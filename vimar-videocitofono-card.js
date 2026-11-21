@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.3";
+const VERSION = "0.2.4";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -106,7 +106,9 @@ class VimarVideocitofonoCard extends HTMLElement {
   _toggle(id) { if (id && this._hass) this._hass.callService("switch", "toggle", { entity_id: id }); }
 
   _build() {
-    const r = this.attachShadow({ mode: "open" });
+    // Riusa lo shadow root se c'e' gia' (setConfig puo' richiamare _build: attachShadow
+    // una seconda volta lancia eccezione e rompe la card nell'editor).
+    const r = this._shadow || (this._shadow = this.attachShadow({ mode: "open" }));
     const c = this._config;
     // ADATTIVA: mostra solo cio' che e' configurato (un entity_id non vuoto).
     // Cosi' su Vimar si vede tutto, su Dahua spariscono SIP/DND/Videosegreteria/Rispondi.
