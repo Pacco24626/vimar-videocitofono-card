@@ -1,21 +1,21 @@
 /*
  * Vimar Videocitofono Card — stile Nexus (coerente con Nice / Irrigazione / Centrale Termica)
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
- * File singolo, custom element vanilla. Nessun build.
+ * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
   .corpo {
     --vc-verde:#2E9E6B; --vc-verde-scuro:#23805A;
-    --vc-rosso:#DE4A51; --vc-rosso-scuro:#C93C43; --vc-rosso-chiaro:#FBE7E8;
+    --vc-rosso:#DE4A51; --vc-rosso-scuro:#C93C43;
     --vc-ambra:#E39B32;
     --vc-testo: var(--primary-text-color,#1F2933);
     --vc-grigio: var(--secondary-text-color,#56616F);
     --vc-grigio-chiaro:#8C98A5;
     --vc-bordo: var(--divider-color,#E6EAEF);
-    --vc-riquadro:#F7F9FB;
+    --vc-riquadro: var(--secondary-background-color,#F7F9FB);
     padding:14px;
     font-family: var(--paper-font-body1_-_font-family, inherit);
     color: var(--vc-testo);
@@ -25,15 +25,15 @@ const STILE = `
   .chip { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px;
           font-size:11px; font-weight:500; background:var(--vc-riquadro); border:1px solid var(--vc-bordo); color:var(--vc-grigio); }
   .chip .pallino { width:8px; height:8px; border-radius:50%; background:var(--vc-grigio-chiaro); }
-  .chip.ok { color:var(--vc-verde-scuro); background:#E6F4EC; border-color:#CDEBDD; }
+  .chip.ok { color:var(--vc-verde); border-color:var(--vc-verde); }
   .chip.ok .pallino { background:var(--vc-verde); }
-  .chip.ko { color:var(--vc-rosso-scuro); background:var(--vc-rosso-chiaro); border-color:#F3C9CC; }
+  .chip.ko { color:var(--vc-rosso); border-color:var(--vc-rosso); }
   .chip.ko .pallino { background:var(--vc-rosso); }
-  .chip.att { color:#9A6212; background:#FDF3E2; border-color:#F3DEBA; }
+  .chip.att { color:var(--vc-ambra); border-color:var(--vc-ambra); }
   .chip.att .pallino { background:var(--vc-ambra); }
 
   .schermo { position:relative; background:#141414; border-radius:14px; aspect-ratio:16/10;
-             overflow:hidden; display:flex; align-items:center; justify-content:center; box-shadow:inset 0 0 0 1px rgba(255,255,255,.06); }
+             overflow:hidden; display:flex; align-items:center; justify-content:center; border:1px solid var(--vc-bordo); }
   .schermo iframe, .schermo img { width:100%; height:100%; border:0; object-fit:cover; display:block; }
   .live { position:absolute; top:10px; left:11px; display:flex; align-items:center; gap:6px;
           background:rgba(0,0,0,.45); padding:3px 9px; border-radius:999px; color:#F2F2F2; font-size:11px; letter-spacing:.06em; }
@@ -48,15 +48,15 @@ const STILE = `
   .ph .t2 { font-size:11px; color:#6E6E6E; }
 
   .banner { display:none; align-items:center; gap:10px; margin-top:12px; padding:11px 14px; border-radius:12px;
-            background:var(--vc-rosso-chiaro); color:var(--vc-rosso-scuro); font-size:15px; font-weight:500; border:1px solid #F3C9CC; }
+            background:var(--vc-rosso); color:#fff; font-size:15px; font-weight:500; }
   .banner.on { display:flex; }
   .banner ha-icon { --mdc-icon-size:22px; animation:vcpulse 1.2s ease-in-out infinite; }
 
   .comandi { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-top:12px; }
   .cmd { display:flex; flex-direction:column; align-items:center; gap:9px; cursor:pointer; user-select:none;
          background:var(--vc-riquadro); border:1px solid var(--vc-bordo); border-radius:14px; padding:14px 6px;
-         transition:transform .07s, background .15s; }
-  .cmd:hover { background:#EEF2F6; }
+         transition:transform .07s, border-color .15s; }
+  .cmd:hover { border-color:var(--vc-grigio-chiaro); }
   .cmd:active { transform:scale(.97); }
   .cmd .cer { width:52px; height:52px; border-radius:50%; display:flex; align-items:center; justify-content:center; }
   .cmd .cer ha-icon { --mdc-icon-size:26px; color:#fff; }
@@ -68,7 +68,7 @@ const STILE = `
          background:var(--vc-riquadro); border:1px solid var(--vc-bordo); border-radius:12px; padding:11px 13px; }
   .int .nm { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--vc-testo); }
   .int .nm ha-icon { --mdc-icon-size:18px; color:var(--vc-grigio-chiaro); }
-  .sw { width:40px; height:22px; border-radius:999px; background:#CFD6DE; position:relative; flex:none; transition:background .15s; }
+  .sw { width:40px; height:22px; border-radius:999px; background:var(--switch-unchecked-track-color,#CFD6DE); position:relative; flex:none; transition:background .15s; }
   .sw .kn { position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%; background:#fff; transition:left .14s; box-shadow:0 1px 2px rgba(0,0,0,.2); }
   .int.on .sw { background:var(--vc-verde); } .int.on .sw .kn { left:20px; }
   .int.on .nm ha-icon { color:var(--vc-verde); }
