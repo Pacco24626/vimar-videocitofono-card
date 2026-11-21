@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -104,32 +104,50 @@ class VimarVideocitofonoCard extends HTMLElement {
 
   _build() {
     const r = this.attachShadow({ mode: "open" });
+    const c = this._config;
+    // ADATTIVA: mostra solo cio' che e' configurato (un entity_id non vuoto).
+    // Cosi' su Vimar si vede tutto, su Dahua spariscono SIP/DND/Videosegreteria/Rispondi.
+    const cmds = [];
+    if (c.answer) cmds.push(["answer", "verde", "mdi:phone", "Rispondi"]);
+    if (c.door) cmds.push(["door", "ambra", "mdi:door-open", "Apriporta"]);
+    if (c.hangup) cmds.push(["hangup", "rosso", "mdi:phone-hangup", "Riaggancia"]);
+    const togs = [];
+    if (c.dnd) togs.push(["dnd", "mdi:bell-off", "Non disturbare"]);
+    if (c.voicemail) togs.push(["voicemail", "mdi:message-text", "Videosegreteria"]);
+
+    const chip = c.sip
+      ? `<span class="chip" id="chip"><span class="pallino"></span><span id="chiptxt">SIP</span></span>`
+      : "";
+    const comandi = cmds.length
+      ? `<div class="comandi" style="grid-template-columns:repeat(${cmds.length},1fr)">` +
+        cmds.map(([id, cls, ic, et]) => `<div class="cmd ${cls}" id="${id}"><span class="cer"><ha-icon icon="${ic}"></ha-icon></span><span class="et">${et}</span></div>`).join("") +
+        `</div>`
+      : "";
+    const interr = togs.length
+      ? `<div class="interruttori" style="grid-template-columns:repeat(${togs.length},1fr)">` +
+        togs.map(([id, ic, nm]) => `<div class="int" id="${id}"><span class="nm"><ha-icon icon="${ic}"></ha-icon>${nm}</span><span class="sw"><span class="kn"></span></span></div>`).join("") +
+        `</div>`
+      : "";
+
     r.innerHTML = `<style>${STILE}</style>
       <ha-card>
         <div class="corpo">
           <div class="testata">
-            <h3 class="titolo">${this._esc(this._config.title)}</h3>
-            <span class="chip" id="chip"><span class="pallino"></span><span id="chiptxt">SIP</span></span>
+            <h3 class="titolo">${this._esc(c.title)}</h3>
+            ${chip}
           </div>
           <div class="schermo" id="schermo"></div>
           <div class="banner" id="banner"><ha-icon icon="mdi:bell-ring"></ha-icon><span>Chiamata in arrivo</span></div>
-          <div class="comandi">
-            <div class="cmd verde" id="answer"><span class="cer"><ha-icon icon="mdi:phone"></ha-icon></span><span class="et">Rispondi</span></div>
-            <div class="cmd ambra" id="door"><span class="cer"><ha-icon icon="mdi:door-open"></ha-icon></span><span class="et">Apriporta</span></div>
-            <div class="cmd rosso" id="hangup"><span class="cer"><ha-icon icon="mdi:phone-hangup"></ha-icon></span><span class="et">Riaggancia</span></div>
-          </div>
-          <div class="interruttori">
-            <div class="int" id="dnd"><span class="nm"><ha-icon icon="mdi:bell-off"></ha-icon>Non disturbare</span><span class="sw"><span class="kn"></span></span></div>
-            <div class="int" id="voicemail"><span class="nm"><ha-icon icon="mdi:message-text"></ha-icon>Videosegreteria</span><span class="sw"><span class="kn"></span></span></div>
-          </div>
+          ${comandi}
+          ${interr}
         </div>
       </ha-card>`;
     const g = (id) => r.getElementById(id);
-    g("answer").onclick = () => this._press(this._config.answer);
-    g("door").onclick = () => this._press(this._config.door);
-    g("hangup").onclick = () => this._press(this._config.hangup);
-    g("dnd").onclick = () => this._toggle(this._config.dnd);
-    g("voicemail").onclick = () => this._toggle(this._config.voicemail);
+    if (c.answer) g("answer").onclick = () => this._press(c.answer);
+    if (c.door) g("door").onclick = () => this._press(c.door);
+    if (c.hangup) g("hangup").onclick = () => this._press(c.hangup);
+    if (c.dnd) g("dnd").onclick = () => this._toggle(c.dnd);
+    if (c.voicemail) g("voicemail").onclick = () => this._toggle(c.voicemail);
     this._r = r;
     this._buildScreen();
     this._built = true;
@@ -157,28 +175,33 @@ class VimarVideocitofonoCard extends HTMLElement {
 
   _update() {
     if (!this._r) return;
+    const g = (id) => this._r.getElementById(id);
     const call = this._s(this._config.call);
-    this._r.getElementById("banner").className = "banner" + (call && call.state === "on" ? " on" : "");
+    const banner = g("banner");
+    if (banner) banner.className = "banner" + (call && call.state === "on" ? " on" : "");
 
     const setInt = (id, ent) => {
+      const el = g(id); if (!el) return;
       const st = this._s(ent); const on = st && st.state === "on";
-      this._r.getElementById(id).className = "int" + (on ? " on" : "");
+      el.className = "int" + (on ? " on" : "");
     };
     setInt("dnd", this._config.dnd);
     setInt("voicemail", this._config.voicemail);
 
-    const sip = this._s(this._config.sip);
-    const chip = this._r.getElementById("chip");
-    let cls = "chip", txt = "SIP —";
-    if (sip) {
-      const s = (sip.state || "").toLowerCase();
-      txt = "SIP: " + sip.state;
-      if (/non\s*regist|fail|errore|error|unavailable/.test(s)) cls = "chip ko";
-      else if (/regist/.test(s)) cls = "chip ok";
-      else cls = "chip att";
+    const chip = g("chip");
+    if (chip) {
+      const sip = this._s(this._config.sip);
+      let cls = "chip", txt = "SIP —";
+      if (sip) {
+        const s = (sip.state || "").toLowerCase();
+        txt = "SIP: " + sip.state;
+        if (/non\s*regist|fail|errore|error|unavailable/.test(s)) cls = "chip ko";
+        else if (/regist/.test(s)) cls = "chip ok";
+        else cls = "chip att";
+      }
+      chip.className = cls;
+      const ct = g("chiptxt"); if (ct) ct.textContent = txt;
     }
-    chip.className = cls;
-    this._r.getElementById("chiptxt").textContent = txt;
   }
 
   _esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
