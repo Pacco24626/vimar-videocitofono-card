@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -39,6 +39,9 @@ const STILE = `
           background:rgba(0,0,0,.45); padding:3px 9px; border-radius:999px; color:#F2F2F2; font-size:11px; letter-spacing:.06em; }
   .live .pt { width:7px; height:7px; border-radius:50%; background:var(--vc-rosso); animation:vcpulse 1.5s ease-in-out infinite; }
   .ora { position:absolute; top:10px; right:12px; color:#C9C9C9; font-size:11px; }
+  .parla { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px;
+           background:rgba(0,0,0,.55); color:#fff; padding:4px 12px; border-radius:999px; font-size:11px; letter-spacing:.02em; }
+  .parla ha-icon { --mdc-icon-size:15px; }
   .mirino { position:absolute; width:20px; height:20px; border-color:rgba(255,255,255,.3); }
   .mirino.bl { left:12px; bottom:12px; border-left:2px solid; border-bottom:2px solid; }
   .mirino.br { right:12px; bottom:12px; border-right:2px solid; border-bottom:2px solid; }
@@ -159,12 +162,24 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (c.stream_url) {
       sc.innerHTML = `<iframe src="${this._esc(c.stream_url)}" allow="autoplay; microphone"></iframe>
         <div class="live"><span class="pt"></span>live</div>`;
-    } else if (c.camera && this._s(c.camera)) {
-      const pic = (this._s(c.camera).attributes || {}).entity_picture || "";
-      sc.innerHTML = pic ? `<img src="${this._esc(pic)}"><div class="live"><span class="pt"></span>live</div>` : this._phScreen();
+    } else if (c.camera) {
+      // snapshot della targa; toccando si apre la vista LIVE nativa (con l'audio
+      // bidirezionale, se la telecamera lo supporta).
+      const st = this._s(c.camera);
+      const pic = st ? (st.attributes || {}).entity_picture || "" : "";
+      sc.innerHTML =
+        (pic ? `<img src="${this._esc(pic)}"><div class="live"><span class="pt"></span>live</div>` : this._phScreen()) +
+        `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
+      sc.style.cursor = "pointer";
+      sc.onclick = () => this._moreInfo(c.camera);
     } else {
       sc.innerHTML = this._phScreen();
     }
+  }
+
+  _moreInfo(id) {
+    if (!id) return;
+    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
   }
   _phScreen() {
     return `<div class="ph"><ha-icon icon="mdi:cctv"></ha-icon><div class="t1">Monitor targa</div>
