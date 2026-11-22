@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.10";
+const VERSION = "0.2.11";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -250,10 +250,9 @@ class VimarVideocitofonoCard extends HTMLElement {
         </div>
       </ha-card>`;
     const g = (id) => r.getElementById(id);
-    // Rispondi: e' un gesto utente -> ne approfitto per smutare l'audio (l'autoplay
-    // parte muto). Bloccato se gia' "in conversazione" (due dispositivi che rispondono
-    // riavviano il relay audio dell'add-on). Riaggancia rimette muto.
-    if (c.answer && g("answer")) g("answer").onclick = () => { if (this._convActive) return; this._press(c.answer); this._setAudio(true); };
+    // Rispondi: solo con chiamata in arrivo (vedi _answerBlocked in _update). E' un gesto
+    // utente -> ne approfitto per smutare l'audio (l'autoplay parte muto). Riaggancia rimuta.
+    if (c.answer && g("answer")) g("answer").onclick = () => { if (this._answerBlocked) return; this._press(c.answer); this._setAudio(true); };
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
     if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
@@ -437,11 +436,14 @@ class VimarVideocitofonoCard extends HTMLElement {
     const sState = stEnt ? (stEnt.state || "").toLowerCase() : "";
     this._convActive = /convers/.test(sState);
     const atRest = /riposo|idle/.test(sState);
-    // Rispondi resta attivo anche a riposo: apre il canale audio verso la targa anche senza
-    // suonata (autoaccensione, come nei videocitofoni). Disabilitato SOLO quando lo Stato e'
-    // gia' "in conversazione" (due dispositivi che rispondono riavviano il relay dell'add-on).
+    const ringing = /arrivo/.test(sState);
+    // Rispondi attivo SOLO con una chiamata in arrivo. A riposo non fa nulla: l'apertura
+    // senza suonata e' un comando SEPARATO "Autoaccensione" (entita' dedicata dell'add-on,
+    // non ancora costruita qui). In conversazione disabilitato. Senza sensore Stato (setup
+    // non-add-on) resta abilitato (non si sa lo stato, decide l'utente).
+    this._answerBlocked = !!stEnt && !ringing;
     const ans = g("answer");
-    if (ans) ans.classList.toggle("disab", this._convActive);
+    if (ans) ans.classList.toggle("disab", this._answerBlocked);
     // Rimuta SOLO alla transizione verso "a riposo" da squillo/conversazione, NON a ogni
     // aggiornamento (_update gira a ogni cambio di stato di qualunque entita'): cosi' il tasto
     // altoparlante resta padrone a riposo (acceso finche' non lo spegne l'utente o una chiamata finisce).
