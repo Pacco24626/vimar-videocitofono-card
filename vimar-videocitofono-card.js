@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.5";
+const VERSION = "0.2.7";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -147,17 +147,58 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._built = false;
   }
 
-  set hass(hass) { this._hass = hass; if (!this._built) this._build(); this._update(); }
+  set hass(hass) {
+    this._hass = hass;
+    // Una sola volta: chiedo la config all'integrazione (stesso WS del guardiano). Se
+    // c'e' e use_addon e' ON, la card si adegua al ponte da sola (vedi _eff()).
+    if (!this._wsAsked) { this._wsAsked = true; this._fetchWs(); }
+    if (!this._built) this._build();
+    this._update();
+  }
   getCardSize() { return 7; }
   _s(id) { return (this._hass && id && this._hass.states[id]) || null; }
   _press(id) { if (id && this._hass) this._hass.callService("button", "press", { entity_id: id }); }
   _toggle(id) { if (id && this._hass) this._hass.callService("switch", "toggle", { entity_id: id }); }
 
+  // Config dell'integrazione via WS (presente solo se Nexus Videocitofono e' installata).
+  // Al ritorno ricostruisco: entita' e camera possono cambiare.
+  _fetchWs() {
+    if (!this._hass || !this._hass.callWS) return;
+    this._hass.callWS({ type: "nexus_videocitofono/config" }).then((cfg) => {
+      this._ws = cfg || null;
+      if (this._built) { this._built = false; this._stopLive(); }
+      if (this._hass) { this._build(); this._update(); }
+    }).catch(() => { this._ws = null; });
+  }
+
+  // Config EFFETTIVA: lo YAML della card, salvo quando l'integrazione dice use_addon ON.
+  // In quel caso le entita' del ponte (gia' risolte dal WS) VINCONO, la camera e' lo
+  // stream "intercom", il chip segue la registrazione SIP e DND/videosegreteria spariscono
+  // (sul Dahua non esistono). Serve il flag esplicito del WS (integrazione >= 0.2.7);
+  // col WS vecchio, o senza integrazione, resta lo YAML -> nessuna regressione su Vimar.
+  _eff() {
+    const base = this._config || {};
+    const w = this._ws;
+    if (w && w.use_addon) {
+      return Object.assign({}, base, {
+        call: w.call_sensor || base.call,
+        answer: w.answer || base.answer,
+        door: w.door || base.door,
+        hangup: w.hangup || base.hangup,
+        camera: w.camera || base.camera,
+        sip: w.reg_sensor || base.sip,
+        dnd: "",
+        voicemail: "",
+      });
+    }
+    return base;
+  }
+
   _build() {
     // Riusa lo shadow root se c'e' gia' (setConfig puo' richiamare _build: attachShadow
     // una seconda volta lancia eccezione e rompe la card nell'editor).
     const r = this._shadow || (this._shadow = this.attachShadow({ mode: "open" }));
-    const c = this._config;
+    const c = this._eff();
     // ADATTIVA: mostra solo cio' che e' configurato (un entity_id non vuoto).
     // Cosi' su Vimar si vede tutto, su Dahua spariscono SIP/DND/Videosegreteria/Rispondi.
     const cmds = [];
@@ -211,7 +252,7 @@ class VimarVideocitofonoCard extends HTMLElement {
 
   _buildScreen() {
     const sc = this._r.getElementById("schermo");
-    const c = this._config;
+    const c = this._eff();
     if (c.stream_url) {
       sc.innerHTML = `<iframe src="${this._esc(c.stream_url)}" allow="autoplay; microphone"></iframe>
         <div class="live"><span class="pt"></span>live</div>`;
@@ -252,8 +293,9 @@ class VimarVideocitofonoCard extends HTMLElement {
     } catch (e) { this._startLive(); }
   }
   _startLive() {
-    if (this._rtc || !this._vid || !this._hass || !this._config || !this._config.camera) return;
-    this._rtc = nxStartWebRTC(this._hass, this._config.camera, this._vid, () => {});
+    const cam = this._eff().camera;
+    if (this._rtc || !this._vid || !this._hass || !cam) return;
+    this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
   }
   _stopLive(keepObserver) {
     if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
@@ -261,7 +303,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; }
   }
   connectedCallback() {
-    if (this._built && this._config && this._config.camera && this._vid && !this._io) this._setupLive();
+    if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
   }
   disconnectedCallback() { this._stopLive(); }
 
@@ -278,8 +320,9 @@ class VimarVideocitofonoCard extends HTMLElement {
 
   _update() {
     if (!this._r) return;
+    const c = this._eff();
     const g = (id) => this._r.getElementById(id);
-    const call = this._s(this._config.call);
+    const call = this._s(c.call);
     const banner = g("banner");
     if (banner) banner.className = "banner" + (call && call.state === "on" ? " on" : "");
 
@@ -288,12 +331,12 @@ class VimarVideocitofonoCard extends HTMLElement {
       const st = this._s(ent); const on = st && st.state === "on";
       el.className = "int" + (on ? " on" : "");
     };
-    setInt("dnd", this._config.dnd);
-    setInt("voicemail", this._config.voicemail);
+    setInt("dnd", c.dnd);
+    setInt("voicemail", c.voicemail);
 
     const chip = g("chip");
     if (chip) {
-      const sip = this._s(this._config.sip);
+      const sip = this._s(c.sip);
       let cls = "chip", txt = "SIP —";
       if (sip) {
         const s = (sip.state || "").toLowerCase();
