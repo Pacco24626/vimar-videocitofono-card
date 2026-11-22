@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.9";
+const VERSION = "0.2.10";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -436,9 +436,18 @@ class VimarVideocitofonoCard extends HTMLElement {
     const stEnt = this._s(c.status);
     const sState = stEnt ? (stEnt.state || "").toLowerCase() : "";
     this._convActive = /convers/.test(sState);
+    const atRest = /riposo|idle/.test(sState);
+    // Rispondi resta attivo anche a riposo: apre il canale audio verso la targa anche senza
+    // suonata (autoaccensione, come nei videocitofoni). Disabilitato SOLO quando lo Stato e'
+    // gia' "in conversazione" (due dispositivi che rispondono riavviano il relay dell'add-on).
     const ans = g("answer");
     if (ans) ans.classList.toggle("disab", this._convActive);
-    if (/riposo|idle/.test(sState) && this._audioOn) this._setAudio(false);
+    // Rimuta SOLO alla transizione verso "a riposo" da squillo/conversazione, NON a ogni
+    // aggiornamento (_update gira a ogni cambio di stato di qualunque entita'): cosi' il tasto
+    // altoparlante resta padrone a riposo (acceso finche' non lo spegne l'utente o una chiamata finisce).
+    const wasActive = /arrivo|convers|ringing|squill/.test(this._prevStatus || "");
+    if (atRest && wasActive && this._audioOn) this._setAudio(false);
+    this._prevStatus = sState;
     this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
 
     const setInt = (id, ent) => {
