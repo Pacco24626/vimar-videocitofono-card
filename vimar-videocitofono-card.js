@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.0";
+const VERSION = "0.3.2";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -48,6 +48,11 @@ const STILE = `
          background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; cursor:pointer; color:#F2F2F2; }
   .spk ha-icon { --mdc-icon-size:17px; }
   .spk.on { background:var(--vc-verde); color:#fff; }
+  .cdown { position:absolute; top:10px; left:50%; transform:translateX(-50%); display:none;
+           align-items:center; gap:5px; background:rgba(0,0,0,.5); color:#F2F2F2; font-size:12px;
+           padding:3px 10px; border-radius:999px; font-variant-numeric:tabular-nums; letter-spacing:.02em; }
+  .cdown.on { display:inline-flex; }
+  .cdown.warn { background:var(--vc-rosso); color:#fff; }
   .conn { position:absolute; inset:0; display:none; align-items:center; justify-content:center; gap:8px;
           background:rgba(20,20,20,.55); color:#E8E8E8; font-size:12px; letter-spacing:.02em; }
   .conn.on { display:flex; }
@@ -294,6 +299,7 @@ class VimarVideocitofonoCard extends HTMLElement {
         `<video class="vlive" playsinline muted></video>` +
         `<div class="conn" id="conn"><span class="dot"></span>collegamento in corso…</div>` +
         `<div class="live"><span class="pt"></span>live</div>` +
+        `<div class="cdown" id="cdown"></div>` +
         `<div class="spk" id="spk"><ha-icon icon="mdi:volume-off"></ha-icon></div>` +
         `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
       const img = sc.querySelector("img");
@@ -398,6 +404,26 @@ class VimarVideocitofonoCard extends HTMLElement {
     const show = (this._connecting || this._dialing) && this._vid && this._vid.videoWidth === 0;
     if (el) el.className = "conn" + (show ? " on" : "");
   }
+  // ---- conto alla rovescia durata max conversazione ----
+  _startCountdown() {
+    this._stopCountdown();
+    this._renderCountdown();
+    try { this._cdTimer = setInterval(() => this._renderCountdown(), 1000); } catch (e) {}
+  }
+  _stopCountdown() {
+    if (this._cdTimer) { try { clearInterval(this._cdTimer); } catch (e) {} this._cdTimer = null; }
+    const el = this._r && this._r.getElementById("cdown");
+    if (el) el.className = "cdown";
+  }
+  _renderCountdown() {
+    const el = this._r && this._r.getElementById("cdown");
+    if (!el) return;
+    const rem = Math.max(0, Math.round((this._cdEnd - Date.now()) / 1000));
+    const mm = Math.floor(rem / 60), ss = rem % 60;
+    el.textContent = "⏱ " + mm + ":" + (ss < 10 ? "0" : "") + ss;
+    el.className = "cdown on" + (rem <= 10 ? " warn" : "");
+    if (rem <= 0 && this._cdTimer) { try { clearInterval(this._cdTimer); } catch (e) {} this._cdTimer = null; }
+  }
   _stopLive(keepObserver) {
     this._clearWatchdog();
     if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
@@ -421,7 +447,7 @@ class VimarVideocitofonoCard extends HTMLElement {
   connectedCallback() {
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
   }
-  disconnectedCallback() { this._stopLive(); }
+  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; }
 
   _moreInfo(id) {
     if (!id) return;
@@ -479,6 +505,15 @@ class VimarVideocitofonoCard extends HTMLElement {
       this._wasActive = false;
     }
     this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
+    // Conto alla rovescia della durata massima (talk_timeout_s dal WS). Card-side: parte da
+    // quando la card VEDE iniziare la conversazione, quindi e' approssimato se la plancia si apre
+    // a chiamata gia' in corso. 0 = nessun limite -> niente conto alla rovescia.
+    const tmax = (this._ws && typeof this._ws.talk_timeout_s === "number") ? this._ws.talk_timeout_s : 0;
+    if (this._convActive && tmax > 0) {
+      if (!this._cdActive) { this._cdActive = true; this._cdEnd = Date.now() + tmax * 1000; this._startCountdown(); }
+    } else if (this._cdActive) {
+      this._cdActive = false; this._stopCountdown();
+    }
 
     const setInt = (id, ent) => {
       const el = g(id); if (!el) return;
