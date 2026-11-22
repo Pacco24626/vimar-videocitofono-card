@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -34,7 +34,9 @@ const STILE = `
 
   .schermo { position:relative; background:#141414; border-radius:14px; aspect-ratio:16/10;
              overflow:hidden; display:flex; align-items:center; justify-content:center; border:1px solid var(--vc-bordo); }
-  .schermo iframe, .schermo img { width:100%; height:100%; border:0; object-fit:cover; display:block; }
+  .schermo iframe, .schermo img { position:absolute; inset:0; width:100%; height:100%; border:0; object-fit:cover; display:block; }
+  .schermo .vlive { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:none; background:#141414; }
+  .schermo .vlive.on { display:block; }
   .live { position:absolute; top:10px; left:11px; display:flex; align-items:center; gap:6px;
           background:rgba(0,0,0,.45); padding:3px 9px; border-radius:999px; color:#F2F2F2; font-size:11px; letter-spacing:.06em; }
   .live .pt { width:7px; height:7px; border-radius:50%; background:var(--vc-rosso); animation:vcpulse 1.5s ease-in-out infinite; }
@@ -79,6 +81,52 @@ const STILE = `
   @keyframes vcpulse { 0%,100%{opacity:1} 50%{opacity:.45} }
 `;
 
+// Player WebRTC: RTCPeerConnection nostra + WS camera/webrtc/offer di HA. Gli elementi
+// ha-camera-stream/ha-web-rtc-player non si cablano a mano in una card/overlay custom;
+// questo invece riproduce una qualsiasi camera entity. Restituisce {stop()}.
+function nxStartWebRTC(hass, entityId, videoEl, onFail) {
+  const H = { stopped: false, pc: null, unsub: null, sid: null, candQ: [] };
+  let pc;
+  try { pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] }); }
+  catch (e) { if (onFail) onFail(); return H; }
+  H.pc = pc;
+  const stream = new MediaStream();
+  try { videoEl.srcObject = stream; } catch (e) {}
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
+  pc.ontrack = (e) => { try { stream.addTrack(e.track); } catch (x) {} if (videoEl.play) videoEl.play().catch(() => {}); };
+  const sendCand = (c) => {
+    if (H.stopped || !H.sid) return;
+    try {
+      hass.connection.sendMessagePromise({
+        type: "camera/webrtc/candidate", entity_id: entityId, session_id: H.sid,
+        candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex },
+      }).catch(() => {});
+    } catch (x) {}
+  };
+  pc.onicecandidate = (e) => { if (!e.candidate) return; if (H.sid) sendCand(e.candidate); else H.candQ.push(e.candidate); };
+  pc.oniceconnectionstatechange = () => { if (pc.iceConnectionState === "failed" && onFail) onFail(); };
+  pc.createOffer().then((offer) => pc.setLocalDescription(offer)).then(() => {
+    if (H.stopped) return;
+    return hass.connection.subscribeMessage((msg) => {
+      if (H.stopped) return;
+      if (msg.type === "session") { H.sid = msg.session_id; H.candQ.forEach(sendCand); H.candQ = []; }
+      else if (msg.type === "answer") { pc.setRemoteDescription({ type: "answer", sdp: msg.answer }).catch(() => {}); }
+      else if (msg.type === "candidate") { try { pc.addIceCandidate(msg.candidate); } catch (x) {} }
+      else if (msg.type === "error") { if (onFail) onFail(); }
+    }, { type: "camera/webrtc/offer", entity_id: entityId, offer: pc.localDescription.sdp }).then(
+      (unsub) => { if (H.stopped) { try { unsub(); } catch (x) {} } else H.unsub = unsub; },
+      () => { if (onFail) onFail(); }
+    );
+  }).catch(() => { if (onFail) onFail(); });
+  H.stop = () => {
+    H.stopped = true;
+    try { if (H.unsub) H.unsub(); } catch (e) {}
+    try { pc.close(); } catch (e) {}
+  };
+  return H;
+}
+
 class VimarVideocitofonoCard extends HTMLElement {
   setConfig(config) {
     this._config = Object.assign(
@@ -116,11 +164,14 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (c.answer) cmds.push(["answer", "verde", "mdi:phone", "Rispondi"]);
     if (c.door) cmds.push(["door", "ambra", "mdi:door-open", "Apriporta"]);
     if (c.hangup) cmds.push(["hangup", "rosso", "mdi:phone-hangup", "Riaggancia"]);
+    // Comandi extra Vimar (DND, videosegreteria, stato SIP): mostrati SOLO se l'entita'
+    // esiste davvero. Su Dahua le entita' Vimar non esistono -> non compaiono, senza
+    // toccare alcuna configurazione (requisito: niente DND/videosegreteria su Dahua).
     const togs = [];
-    if (c.dnd) togs.push(["dnd", "mdi:bell-off", "Non disturbare"]);
-    if (c.voicemail) togs.push(["voicemail", "mdi:message-text", "Videosegreteria"]);
+    if (c.dnd && this._s(c.dnd)) togs.push(["dnd", "mdi:bell-off", "Non disturbare"]);
+    if (c.voicemail && this._s(c.voicemail)) togs.push(["voicemail", "mdi:message-text", "Videosegreteria"]);
 
-    const chip = c.sip
+    const chip = (c.sip && this._s(c.sip))
       ? `<span class="chip" id="chip"><span class="pallino"></span><span id="chiptxt">SIP</span></span>`
       : "";
     const comandi = cmds.length
@@ -148,11 +199,11 @@ class VimarVideocitofonoCard extends HTMLElement {
         </div>
       </ha-card>`;
     const g = (id) => r.getElementById(id);
-    if (c.answer) g("answer").onclick = () => this._press(c.answer);
-    if (c.door) g("door").onclick = () => this._press(c.door);
-    if (c.hangup) g("hangup").onclick = () => this._press(c.hangup);
-    if (c.dnd) g("dnd").onclick = () => this._toggle(c.dnd);
-    if (c.voicemail) g("voicemail").onclick = () => this._toggle(c.voicemail);
+    if (c.answer && g("answer")) g("answer").onclick = () => this._press(c.answer);
+    if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
+    if (c.hangup && g("hangup")) g("hangup").onclick = () => this._press(c.hangup);
+    if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
+    if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
     this._r = r;
     this._buildScreen();
     this._built = true;
@@ -165,19 +216,54 @@ class VimarVideocitofonoCard extends HTMLElement {
       sc.innerHTML = `<iframe src="${this._esc(c.stream_url)}" allow="autoplay; microphone"></iframe>
         <div class="live"><span class="pt"></span>live</div>`;
     } else if (c.camera) {
-      // snapshot della targa; toccando si apre la vista LIVE nativa (con l'audio
-      // bidirezionale, se la telecamera lo supporta).
+      // Poster snapshot subito; sopra, il video LIVE WebRTC che lo copre appena parte
+      // (niente schermo nero in attesa). Toccando si apre la vista nativa (che ha
+      // l'audio bidirezionale finche' non lo integriamo qui).
       const st = this._s(c.camera);
       const pic = st ? (st.attributes || {}).entity_picture || "" : "";
       sc.innerHTML =
-        (pic ? `<img src="${this._esc(pic)}"><div class="live"><span class="pt"></span>live</div>` : this._phScreen()) +
+        (pic ? `<img src="${this._esc(pic)}">` : this._phScreen()) +
+        `<video class="vlive" playsinline muted></video>` +
+        `<div class="live"><span class="pt"></span>live</div>` +
         `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
       sc.style.cursor = "pointer";
       sc.onclick = () => this._moreInfo(c.camera);
+      this._setupLive();
     } else {
       sc.innerHTML = this._phScreen();
     }
   }
+
+  // ---- video live (WebRTC) ----
+  // Avvia lo stream solo quando la card e' visibile (IntersectionObserver): niente
+  // stream se non la si sta guardando. Si ferma a card nascosta o rimossa.
+  _setupLive() {
+    this._stopLive();
+    const vid = this._r && this._r.querySelector(".vlive");
+    if (!vid) return;
+    this._vid = vid;
+    vid.addEventListener("playing", () => vid.classList.add("on"));
+    try {
+      this._io = new IntersectionObserver((ents) => {
+        if (ents.some((e) => e.isIntersecting)) this._startLive();
+        else this._stopLive(true);
+      }, { threshold: 0.15 });
+      this._io.observe(this);
+    } catch (e) { this._startLive(); }
+  }
+  _startLive() {
+    if (this._rtc || !this._vid || !this._hass || !this._config || !this._config.camera) return;
+    this._rtc = nxStartWebRTC(this._hass, this._config.camera, this._vid, () => {});
+  }
+  _stopLive(keepObserver) {
+    if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
+    if (this._vid) this._vid.classList.remove("on");
+    if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; }
+  }
+  connectedCallback() {
+    if (this._built && this._config && this._config.camera && this._vid && !this._io) this._setupLive();
+  }
+  disconnectedCallback() { this._stopLive(); }
 
   _moreInfo(id) {
     if (!id) return;
