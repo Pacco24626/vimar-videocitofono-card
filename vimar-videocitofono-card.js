@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.7";
+const VERSION = "0.2.8";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -44,6 +44,10 @@ const STILE = `
   .parla { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px;
            background:rgba(0,0,0,.55); color:#fff; padding:4px 12px; border-radius:999px; font-size:11px; letter-spacing:.02em; }
   .parla ha-icon { --mdc-icon-size:15px; }
+  .spk { position:absolute; top:10px; right:12px; width:30px; height:30px; border-radius:50%;
+         background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; cursor:pointer; color:#F2F2F2; }
+  .spk ha-icon { --mdc-icon-size:17px; }
+  .spk.on { background:var(--vc-verde); color:#fff; }
   .mirino { position:absolute; width:20px; height:20px; border-color:rgba(255,255,255,.3); }
   .mirino.bl { left:12px; bottom:12px; border-left:2px solid; border-bottom:2px solid; }
   .mirino.br { right:12px; bottom:12px; border-right:2px solid; border-bottom:2px solid; }
@@ -67,6 +71,7 @@ const STILE = `
   .cmd .cer ha-icon { --mdc-icon-size:26px; color:#fff; }
   .cmd .et { font-size:13px; font-weight:500; color:var(--vc-testo); }
   .cmd.verde .cer { background:var(--vc-verde); } .cmd.ambra .cer { background:var(--vc-ambra); } .cmd.rosso .cer { background:var(--vc-rosso); }
+  .cmd.disab { opacity:.45; cursor:default; } .cmd.disab:active { transform:none; }
 
   .interruttori { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px; }
   .int { display:flex; align-items:center; justify-content:space-between; cursor:pointer;
@@ -187,6 +192,7 @@ class VimarVideocitofonoCard extends HTMLElement {
         hangup: w.hangup || base.hangup,
         camera: w.camera || base.camera,
         sip: w.reg_sensor || base.sip,
+        status: w.status_sensor || base.status,
         dnd: "",
         voicemail: "",
       });
@@ -240,9 +246,12 @@ class VimarVideocitofonoCard extends HTMLElement {
         </div>
       </ha-card>`;
     const g = (id) => r.getElementById(id);
-    if (c.answer && g("answer")) g("answer").onclick = () => this._press(c.answer);
+    // Rispondi: e' un gesto utente -> ne approfitto per smutare l'audio (l'autoplay
+    // parte muto). Bloccato se gia' "in conversazione" (due dispositivi che rispondono
+    // riavviano il relay audio dell'add-on). Riaggancia rimette muto.
+    if (c.answer && g("answer")) g("answer").onclick = () => { if (this._convActive) return; this._press(c.answer); this._setAudio(true); };
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
-    if (c.hangup && g("hangup")) g("hangup").onclick = () => this._press(c.hangup);
+    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
     if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
     this._r = r;
@@ -262,14 +271,24 @@ class VimarVideocitofonoCard extends HTMLElement {
       // l'audio bidirezionale finche' non lo integriamo qui).
       const st = this._s(c.camera);
       const pic = st ? (st.attributes || {}).entity_picture || "" : "";
+      // Sfondo SEMPRE la grafica "Monitor targa"; sopra l'eventuale still (camera
+      // intercom non ne ha -> onerror lo nasconde, niente icona immagine rotta); sopra
+      // ancora il video LIVE che li copre appena parte.
       sc.innerHTML =
-        (pic ? `<img src="${this._esc(pic)}">` : this._phScreen()) +
+        this._phScreen() +
+        (pic ? `<img src="${this._esc(pic)}">` : "") +
         `<video class="vlive" playsinline muted></video>` +
         `<div class="live"><span class="pt"></span>live</div>` +
+        `<div class="spk" id="spk"><ha-icon icon="mdi:volume-off"></ha-icon></div>` +
         `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
+      const img = sc.querySelector("img");
+      if (img) img.onerror = () => { img.style.display = "none"; };
       sc.style.cursor = "pointer";
       sc.onclick = () => this._moreInfo(c.camera);
+      const spk = sc.querySelector("#spk");
+      if (spk) spk.onclick = (e) => { e.stopPropagation(); this._setAudio(!this._audioOn); };
       this._setupLive();
+      this._setAudio(!!this._audioOn); // riflette lo stato audio corrente sul nuovo bottone/video
     } else {
       sc.innerHTML = this._phScreen();
     }
@@ -302,6 +321,19 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (this._vid) this._vid.classList.remove("on");
     if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; }
   }
+  // Audio della targa: il <video> parte muto (l'autoplay muto non viene bloccato);
+  // si smuta solo su un gesto utente (Rispondi o il bottone altoparlante) e si rimuta
+  // su Riaggancia o quando lo Stato torna "a riposo".
+  _setAudio(on) {
+    this._audioOn = !!on;
+    if (this._vid) { try { this._vid.muted = !this._audioOn; } catch (e) {} }
+    const spk = this._r && this._r.getElementById("spk");
+    if (spk) {
+      spk.classList.toggle("on", this._audioOn);
+      const ic = spk.querySelector("ha-icon");
+      if (ic) ic.setAttribute("icon", this._audioOn ? "mdi:volume-high" : "mdi:volume-off");
+    }
+  }
   connectedCallback() {
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
   }
@@ -325,6 +357,15 @@ class VimarVideocitofonoCard extends HTMLElement {
     const call = this._s(c.call);
     const banner = g("banner");
     if (banner) banner.className = "banner" + (call && call.state === "on" ? " on" : "");
+
+    // Stato conversazione (add-on): disabilito Rispondi quando e' gia' "in conversazione",
+    // e rimetto muto l'audio quando si torna "a riposo" (fine chiamata).
+    const stEnt = this._s(c.status);
+    const sState = stEnt ? (stEnt.state || "").toLowerCase() : "";
+    this._convActive = /convers/.test(sState);
+    const ans = g("answer");
+    if (ans) ans.classList.toggle("disab", this._convActive);
+    if (/riposo|idle/.test(sState) && this._audioOn) this._setAudio(false);
 
     const setInt = (id, ent) => {
       const el = g(id); if (!el) return;
