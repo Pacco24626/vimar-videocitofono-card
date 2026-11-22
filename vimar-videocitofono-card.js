@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.11";
+const VERSION = "0.3.0";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -168,6 +168,14 @@ class VimarVideocitofonoCard extends HTMLElement {
   _s(id) { return (this._hass && id && this._hass.states[id]) || null; }
   _press(id) { if (id && this._hass) this._hass.callService("button", "press", { entity_id: id }); }
   _toggle(id) { if (id && this._hass) this._hass.callService("switch", "toggle", { entity_id: id }); }
+  // Azione del tasto primario: Rispondi (chiamata in arrivo) o Autoaccensione (a riposo).
+  // La modalita' e lo stato disabilitato li calcola _update. Smuta l'audio sul gesto.
+  _primaryAction() {
+    if (this._primaryDisabled) return;
+    const c = this._eff();
+    const id = this._primaryMode === "autostart" ? c.autostart : c.answer;
+    if (id) { this._press(id); this._setAudio(true); }
+  }
 
   // Config dell'integrazione via WS (presente solo se Nexus Videocitofono e' installata).
   // Al ritorno ricostruisco: entita' e camera possono cambiare.
@@ -197,6 +205,7 @@ class VimarVideocitofonoCard extends HTMLElement {
         camera: w.camera || base.camera,
         sip: w.reg_sensor || base.sip,
         status: w.status_sensor || base.status,
+        autostart: w.autostart || base.autostart,
         dnd: "",
         voicemail: "",
       });
@@ -212,7 +221,9 @@ class VimarVideocitofonoCard extends HTMLElement {
     // ADATTIVA: mostra solo cio' che e' configurato (un entity_id non vuoto).
     // Cosi' su Vimar si vede tutto, su Dahua spariscono SIP/DND/Videosegreteria/Rispondi.
     const cmds = [];
-    if (c.answer) cmds.push(["answer", "verde", "mdi:phone", "Rispondi"]);
+    // Tasto primario "answer": etichetta/icona/azione cambiano per stato in _update
+    // (Rispondi con chiamata in arrivo, Autoaccensione a riposo se l'add-on la espone).
+    if (c.answer || c.autostart) cmds.push(["answer", "verde", "mdi:phone", "Rispondi"]);
     if (c.door) cmds.push(["door", "ambra", "mdi:door-open", "Apriporta"]);
     if (c.hangup) cmds.push(["hangup", "rosso", "mdi:phone-hangup", "Riaggancia"]);
     // Comandi extra Vimar (DND, videosegreteria, stato SIP): mostrati SOLO se l'entita'
@@ -250,9 +261,9 @@ class VimarVideocitofonoCard extends HTMLElement {
         </div>
       </ha-card>`;
     const g = (id) => r.getElementById(id);
-    // Rispondi: solo con chiamata in arrivo (vedi _answerBlocked in _update). E' un gesto
-    // utente -> ne approfitto per smutare l'audio (l'autoplay parte muto). Riaggancia rimuta.
-    if (c.answer && g("answer")) g("answer").onclick = () => { if (this._answerBlocked) return; this._press(c.answer); this._setAudio(true); };
+    // Tasto primario: l'azione dipende dallo stato (vedi _primaryAction / _update). Smuta
+    // l'audio sul gesto utente (l'autoplay parte muto). Riaggancia rimuta.
+    if ((c.answer || c.autostart) && g("answer")) g("answer").onclick = () => this._primaryAction();
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
     if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
@@ -384,7 +395,8 @@ class VimarVideocitofonoCard extends HTMLElement {
   _clearWatchdog() { if (this._wd) { try { clearTimeout(this._wd); } catch (e) {} this._wd = null; } }
   _renderConnecting() {
     const el = this._r && this._r.getElementById("conn");
-    if (el) el.className = "conn" + ((this._connecting && this._vid && this._vid.videoWidth === 0) ? " on" : "");
+    const show = (this._connecting || this._dialing) && this._vid && this._vid.videoWidth === 0;
+    if (el) el.className = "conn" + (show ? " on" : "");
   }
   _stopLive(keepObserver) {
     this._clearWatchdog();
@@ -437,19 +449,35 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._convActive = /convers/.test(sState);
     const atRest = /riposo|idle/.test(sState);
     const ringing = /arrivo/.test(sState);
-    // Rispondi attivo SOLO con una chiamata in arrivo. A riposo non fa nulla: l'apertura
-    // senza suonata e' un comando SEPARATO "Autoaccensione" (entita' dedicata dell'add-on,
-    // non ancora costruita qui). In conversazione disabilitato. Senza sensore Stato (setup
-    // non-add-on) resta abilitato (non si sa lo stato, decide l'utente).
-    this._answerBlocked = !!stEnt && !ringing;
+    // "autoaccensione..." = chiamata uscente in corso (attributo dialing o testo stato).
+    const dialing = !!(stEnt && stEnt.attributes && stEnt.attributes.dialing) || /autoaccens/.test(sState);
+    this._dialing = dialing;
+    // Tasto primario: Rispondi con chiamata IN ARRIVO; Autoaccensione a riposo se l'add-on la
+    // espone; disabilitato in conversazione o durante "autoaccensione...". A riposo senza
+    // Autoaccensione resta "Rispondi" grigio. Senza sensore Stato (non-add-on) Rispondi attivo.
     const ans = g("answer");
-    if (ans) ans.classList.toggle("disab", this._answerBlocked);
-    // Rimuta SOLO alla transizione verso "a riposo" da squillo/conversazione, NON a ogni
+    if (ans) {
+      let label = "Rispondi", icon = "mdi:phone", mode = "answer", disabled = false;
+      if (ringing) { /* Rispondi attivo */ }
+      else if (this._convActive || dialing) { disabled = true; }
+      else if (c.autostart) { label = "Autoaccensione"; icon = "mdi:phone-outgoing"; mode = "autostart"; }
+      else if (stEnt) { disabled = true; }
+      this._primaryMode = mode;
+      this._primaryDisabled = disabled;
+      ans.classList.toggle("disab", disabled);
+      const et = ans.querySelector(".et"); if (et && et.textContent !== label) et.textContent = label;
+      const ci = ans.querySelector(".cer ha-icon"); if (ci && ci.getAttribute("icon") !== icon) ci.setAttribute("icon", icon);
+    }
+    this._renderConnecting(); // "collegamento in corso" durante l'autoaccensione senza video
+    // Rimuta SOLO quando una chiamata FINISCE (da uno stato attivo verso "a riposo"), NON a ogni
     // aggiornamento (_update gira a ogni cambio di stato di qualunque entita'): cosi' il tasto
-    // altoparlante resta padrone a riposo (acceso finche' non lo spegne l'utente o una chiamata finisce).
-    const wasActive = /arrivo|convers|ringing|squill/.test(this._prevStatus || "");
-    if (atRest && wasActive && this._audioOn) this._setAudio(false);
-    this._prevStatus = sState;
+    // altoparlante resta padrone a riposo. Flag STICKY: robusto anche se lo Stato passa per
+    // unavailable/unknown prima di "a riposo" (uno stato intermedio non perde la transizione).
+    if (ringing || this._convActive || dialing) this._wasActive = true;
+    if (atRest) {
+      if (this._wasActive && this._audioOn) this._setAudio(false);
+      this._wasActive = false;
+    }
     this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
 
     const setInt = (id, ent) => {
