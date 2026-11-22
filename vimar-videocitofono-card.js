@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.2";
+const VERSION = "0.3.3";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -44,6 +44,11 @@ const STILE = `
   .parla { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px;
            background:rgba(0,0,0,.55); color:#fff; padding:4px 12px; border-radius:999px; font-size:11px; letter-spacing:.02em; }
   .parla ha-icon { --mdc-icon-size:15px; }
+  .mic { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:none; align-items:center; gap:6px;
+         background:var(--vc-verde); color:#fff; padding:4px 12px; border-radius:999px; font-size:11px; cursor:pointer; letter-spacing:.02em; }
+  .mic.on { display:inline-flex; }
+  .mic.muted { background:var(--vc-rosso); }
+  .mic ha-icon { --mdc-icon-size:15px; }
   .spk { position:absolute; top:10px; right:12px; width:30px; height:30px; border-radius:50%;
          background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; cursor:pointer; color:#F2F2F2; }
   .spk ha-icon { --mdc-icon-size:17px; }
@@ -99,7 +104,7 @@ const STILE = `
 // ha-camera-stream/ha-web-rtc-player non si cablano a mano in una card/overlay custom;
 // questo invece riproduce una qualsiasi camera entity. Restituisce {stop()}.
 function nxStartWebRTC(hass, entityId, videoEl, onFail) {
-  const H = { stopped: false, pc: null, unsub: null, sid: null, candQ: [] };
+  const H = { stopped: false, pc: null, unsub: null, sid: null, candQ: [], micStream: null, audioSender: null };
   let pc;
   try { pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] }); }
   catch (e) { if (onFail) onFail(); return H; }
@@ -107,7 +112,13 @@ function nxStartWebRTC(hass, entityId, videoEl, onFail) {
   const stream = new MediaStream();
   try { videoEl.srcObject = stream; } catch (e) {}
   pc.addTransceiver("video", { direction: "recvonly" });
-  pc.addTransceiver("audio", { direction: "recvonly" });
+  // Audio SENDRECV: riceve l'audio della targa E puo' inviare il microfono (backchannel del
+  // go2rtc dell'add-on). Senza microfono agganciato invia silenzio, quindi la sola ricezione
+  // resta come prima. ATTENZIONE: il percorso a due vie (browser -> go2rtc HA -> go2rtc add-on
+  // -> VTO) NON e' ancora stato provato: va validato con la prova alla targa; il mic richiede
+  // contesto sicuro (app Companion o https).
+  const atx = pc.addTransceiver("audio", { direction: "sendrecv" });
+  H.audioSender = atx.sender;
   pc.ontrack = (e) => { try { stream.addTrack(e.track); } catch (x) {} if (videoEl.play) videoEl.play().catch(() => {}); };
   const sendCand = (c) => {
     if (H.stopped || !H.sid) return;
@@ -133,8 +144,32 @@ function nxStartWebRTC(hass, entityId, videoEl, onFail) {
       () => { if (onFail) onFail(); }
     );
   }).catch(() => { if (onFail) onFail(); });
+  // Microfono (audio a due vie). startMic() va chiamata SU UN GESTO UTENTE (Rispondi/
+  // Autoaccensione) perche' getUserMedia chiede il permesso e lo sblocco autoplay. Con
+  // echoCancellation/noiseSuppression/autoGainControl (tablet a muro = altoparlante + mic aperti).
+  H.startMic = () => {
+    if (H.micStream) return Promise.resolve(true);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return Promise.resolve(false);
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    }).then((ms) => {
+      if (H.stopped) { try { ms.getTracks().forEach((t) => t.stop()); } catch (e) {} return false; }
+      H.micStream = ms;
+      const tr = ms.getAudioTracks()[0];
+      if (tr && H.audioSender) { try { H.audioSender.replaceTrack(tr); } catch (e) {} }
+      return true;
+    }).catch(() => false);
+  };
+  H.setMicMuted = (muted) => {
+    if (H.micStream) H.micStream.getAudioTracks().forEach((t) => { t.enabled = !muted; });
+  };
+  H.stopMic = () => {
+    if (H.micStream) { try { H.micStream.getTracks().forEach((t) => t.stop()); } catch (e) {} H.micStream = null; }
+    if (H.audioSender) { try { H.audioSender.replaceTrack(null); } catch (e) {} }
+  };
   H.stop = () => {
     H.stopped = true;
+    H.stopMic();
     try { if (H.unsub) H.unsub(); } catch (e) {}
     try { pc.close(); } catch (e) {}
   };
@@ -179,7 +214,9 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (this._primaryDisabled) return;
     const c = this._eff();
     const id = this._primaryMode === "autostart" ? c.autostart : c.answer;
-    if (id) { this._press(id); this._setAudio(true); }
+    // Rispondi/Autoaccensione = conversazione bidirezionale: audio targa ON + microfono ON
+    // subito (niente "premi per parlare"). getUserMedia chiesto qui perche' e' un gesto utente.
+    if (id) { this._press(id); this._setAudio(true); this._startMic(); }
   }
 
   // Config dell'integrazione via WS (presente solo se Nexus Videocitofono e' installata).
@@ -270,7 +307,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     // l'audio sul gesto utente (l'autoplay parte muto). Riaggancia rimuta.
     if ((c.answer || c.autostart) && g("answer")) g("answer").onclick = () => this._primaryAction();
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
-    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); };
+    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); this._stopMic(); };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
     if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
     this._r = r;
@@ -301,15 +338,18 @@ class VimarVideocitofonoCard extends HTMLElement {
         `<div class="live"><span class="pt"></span>live</div>` +
         `<div class="cdown" id="cdown"></div>` +
         `<div class="spk" id="spk"><ha-icon icon="mdi:volume-off"></ha-icon></div>` +
-        `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
+        `<div class="mic" id="mic"><ha-icon icon="mdi:microphone"></ha-icon><span id="mictxt">microfono acceso</span></div>`;
       const img = sc.querySelector("img");
       if (img) img.onerror = () => { img.style.display = "none"; };
       sc.style.cursor = "pointer";
       sc.onclick = () => this._moreInfo(c.camera);
       const spk = sc.querySelector("#spk");
       if (spk) spk.onclick = (e) => { e.stopPropagation(); this._setAudio(!this._audioOn); };
+      const mic = sc.querySelector("#mic");
+      if (mic) mic.onclick = (e) => { e.stopPropagation(); this._setMicMuted(!this._micMuted); };
       this._setupLive();
       this._setAudio(!!this._audioOn); // riflette lo stato audio corrente sul nuovo bottone/video
+      this._renderMic();
     } else {
       sc.innerHTML = this._phScreen();
     }
@@ -444,10 +484,35 @@ class VimarVideocitofonoCard extends HTMLElement {
       if (ic) ic.setAttribute("icon", this._audioOn ? "mdi:volume-high" : "mdi:volume-off");
     }
   }
+  // ---- microfono (audio a due vie) ----
+  // NB: da provare alla targa; richiede app Companion/https. Il mic parte ACCESO alla risposta
+  // e si puo' silenziare col suo tasto (rumore in stanza); si chiude a fine conversazione.
+  _startMic() {
+    if (!this._rtc || !this._rtc.startMic) return;
+    this._rtc.startMic().then((ok) => { this._micActive = !!ok; this._micMuted = false; this._renderMic(); });
+  }
+  _setMicMuted(m) {
+    this._micMuted = !!m;
+    if (this._rtc && this._rtc.setMicMuted) this._rtc.setMicMuted(this._micMuted);
+    this._renderMic();
+  }
+  _stopMic() {
+    if (this._rtc && this._rtc.stopMic) this._rtc.stopMic();
+    this._micActive = false; this._micMuted = false; this._renderMic();
+  }
+  _renderMic() {
+    const el = this._r && this._r.getElementById("mic");
+    if (!el) return;
+    el.className = "mic" + (this._micActive ? " on" : "") + (this._micMuted ? " muted" : "");
+    const ic = el.querySelector("ha-icon");
+    if (ic) ic.setAttribute("icon", this._micMuted ? "mdi:microphone-off" : "mdi:microphone");
+    const tx = el.querySelector("#mictxt");
+    if (tx) tx.textContent = this._micMuted ? "microfono muto" : "microfono acceso";
+  }
   connectedCallback() {
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
   }
-  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; }
+  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; }
 
   _moreInfo(id) {
     if (!id) return;
@@ -501,7 +566,10 @@ class VimarVideocitofonoCard extends HTMLElement {
     // unavailable/unknown prima di "a riposo" (uno stato intermedio non perde la transizione).
     if (ringing || this._convActive || dialing) this._wasActive = true;
     if (atRest) {
-      if (this._wasActive && this._audioOn) this._setAudio(false);
+      if (this._wasActive) {
+        if (this._audioOn) this._setAudio(false);
+        if (this._micActive) this._stopMic(); // chiudi il microfono a fine conversazione
+      }
       this._wasActive = false;
     }
     this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
