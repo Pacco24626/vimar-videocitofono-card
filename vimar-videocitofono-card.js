@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.2.8";
+const VERSION = "0.2.9";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -48,6 +48,10 @@ const STILE = `
          background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; cursor:pointer; color:#F2F2F2; }
   .spk ha-icon { --mdc-icon-size:17px; }
   .spk.on { background:var(--vc-verde); color:#fff; }
+  .conn { position:absolute; inset:0; display:none; align-items:center; justify-content:center; gap:8px;
+          background:rgba(20,20,20,.55); color:#E8E8E8; font-size:12px; letter-spacing:.02em; }
+  .conn.on { display:flex; }
+  .conn .dot { width:8px; height:8px; border-radius:50%; background:var(--vc-verde); animation:vcpulse 1s ease-in-out infinite; }
   .mirino { position:absolute; width:20px; height:20px; border-color:rgba(255,255,255,.3); }
   .mirino.bl { left:12px; bottom:12px; border-left:2px solid; border-bottom:2px solid; }
   .mirino.br { right:12px; bottom:12px; border-right:2px solid; border-bottom:2px solid; }
@@ -278,6 +282,7 @@ class VimarVideocitofonoCard extends HTMLElement {
         this._phScreen() +
         (pic ? `<img src="${this._esc(pic)}">` : "") +
         `<video class="vlive" playsinline muted></video>` +
+        `<div class="conn" id="conn"><span class="dot"></span>collegamento in corso…</div>` +
         `<div class="live"><span class="pt"></span>live</div>` +
         `<div class="spk" id="spk"><ha-icon icon="mdi:volume-off"></ha-icon></div>` +
         `<div class="parla"><ha-icon icon="mdi:microphone"></ha-icon>tocca per parlare</div>`;
@@ -295,30 +300,98 @@ class VimarVideocitofonoCard extends HTMLElement {
   }
 
   // ---- video live (WebRTC) ----
-  // Avvia lo stream solo quando la card e' visibile (IntersectionObserver): niente
-  // stream se non la si sta guardando. Si ferma a card nascosta o rimossa.
+  // Il player parte solo quando la card e' visibile (IntersectionObserver) E la marca/stato
+  // lo vuole. Con anteprima (Dahua: flag preview_before_answer assente o true) parte subito;
+  // SENZA anteprima (Vimar: il video esiste solo in chiamata) parte solo "in conversazione"
+  // e, se non arriva il video, richiude e riapre (nuova negoziazione) per qualche tentativo.
+  _previewAvail() {
+    // Flag esposto dall'add-on (>=0.3.3) come attributo del sensore Stato. Assente
+    // (add-on vecchio / nessun ponte) o true => anteprima presente = comportamento Dahua.
+    const st = this._s(this._eff().status);
+    // Stato giu' (unavailable/unknown): gli attributi spariscono -> NON dedurre "anteprima
+    // presente" (aprirebbe la camera a riposo su un Vimar a ogni blip MQTT). Uso l'ultimo
+    // valore noto; default TRUE solo se mai visto (Dahua resta invariato).
+    if (st && (st.state === "unavailable" || st.state === "unknown")) {
+      return this._lastPreview === undefined ? true : this._lastPreview;
+    }
+    const v = st && st.attributes ? st.attributes.preview_before_answer : undefined;
+    const res = v === undefined ? true : !!v;
+    this._lastPreview = res;
+    return res;
+  }
+  _wantPlayer() { return this._previewAvail() ? true : !!this._convActive; }
   _setupLive() {
     this._stopLive();
     const vid = this._r && this._r.querySelector(".vlive");
     if (!vid) return;
+    // Lo stesso <video> persiste fra detach/attach in Lovelace (kiosk) e connectedCallback
+    // puo' richiamare _setupLive sullo stesso elemento: tolgo i listener reveal precedenti
+    // prima di riaggiungerli, altrimenti si accumulano.
+    if (this._reveal) {
+      try { vid.removeEventListener("playing", this._reveal); vid.removeEventListener("resize", this._reveal); } catch (e) {}
+    }
     this._vid = vid;
-    vid.addEventListener("playing", () => vid.classList.add("on"));
+    this._ioVisible = false;
+    // Rivela il <video> solo quando c'e' davvero il video: con anteprima al "playing",
+    // senza anteprima solo a frame arrivati (videoWidth>0), cosi' l'audio-only non mostra
+    // uno schermo nero.
+    const reveal = () => {
+      if (this._previewAvail()) { vid.classList.add("on"); }
+      else if (vid.videoWidth > 0) { vid.classList.add("on"); this._connecting = false; this._renderConnecting(); }
+    };
+    this._reveal = reveal;
+    vid.addEventListener("playing", reveal);
+    vid.addEventListener("resize", reveal);
     try {
       this._io = new IntersectionObserver((ents) => {
-        if (ents.some((e) => e.isIntersecting)) this._startLive();
-        else this._stopLive(true);
+        this._ioVisible = ents.some((e) => e.isIntersecting);
+        this._syncPlayer();
       }, { threshold: 0.15 });
       this._io.observe(this);
-    } catch (e) { this._startLive(); }
+    } catch (e) { this._ioVisible = true; this._syncPlayer(); }
+  }
+  // Allinea il player a "visibile E voluto". Chiamato dall'observer e da _update (cosi' il
+  // passaggio a/da 'in conversazione' apre/chiude il player sulle marche senza anteprima).
+  _syncPlayer() {
+    if (!this._vid) return;
+    if (this._ioVisible && this._wantPlayer()) this._startLive();
+    else this._stopLive(true);
   }
   _startLive() {
     const cam = this._eff().camera;
     if (this._rtc || !this._vid || !this._hass || !cam) return;
+    this._connecting = !this._previewAvail(); // "collegamento in corso" solo dove manca l'anteprima
+    this._renderConnecting();
     this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
+    if (!this._previewAvail()) { this._tries = 0; this._armWatchdog(); }
+  }
+  // Senza anteprima il video arriva solo a chi si collega a video GIA' partito: se dopo
+  // qualche secondo non ci sono frame, richiudo e riapro (rinegozio), per qualche tentativo.
+  _armWatchdog() {
+    this._clearWatchdog();
+    this._wd = setTimeout(() => {
+      this._wd = null;
+      if (!this._rtc || !this._vid || !this._wantPlayer()) return;
+      if (this._vid.videoWidth > 0) { this._connecting = false; this._renderConnecting(); return; }
+      if (this._tries >= 3) { this._connecting = false; this._renderConnecting(); return; } // basta: resta l'audio
+      this._tries++;
+      try { this._rtc.stop(); } catch (e) {}
+      this._rtc = null;
+      const cam = this._eff().camera;
+      if (cam && this._hass) this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
+      this._armWatchdog();
+    }, 5000);
+  }
+  _clearWatchdog() { if (this._wd) { try { clearTimeout(this._wd); } catch (e) {} this._wd = null; } }
+  _renderConnecting() {
+    const el = this._r && this._r.getElementById("conn");
+    if (el) el.className = "conn" + ((this._connecting && this._vid && this._vid.videoWidth === 0) ? " on" : "");
   }
   _stopLive(keepObserver) {
+    this._clearWatchdog();
     if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
     if (this._vid) this._vid.classList.remove("on");
+    this._connecting = false; this._renderConnecting();
     if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; }
   }
   // Audio della targa: il <video> parte muto (l'autoplay muto non viene bloccato);
@@ -366,6 +439,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     const ans = g("answer");
     if (ans) ans.classList.toggle("disab", this._convActive);
     if (/riposo|idle/.test(sState) && this._audioOn) this._setAudio(false);
+    this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
 
     const setInt = (id, ent) => {
       const el = g(id); if (!el) return;
