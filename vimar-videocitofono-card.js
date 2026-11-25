@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.3";
+const VERSION = "0.3.5";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -74,6 +74,10 @@ const STILE = `
             background:var(--vc-rosso); color:#fff; font-size:15px; font-weight:500; }
   .banner.on { display:flex; }
   .banner ha-icon { --mdc-icon-size:22px; animation:vcpulse 1.2s ease-in-out infinite; }
+  .fpbanner { display:none; align-items:center; gap:10px; margin-top:12px; padding:11px 14px; border-radius:12px;
+              background:var(--vc-ambra); color:#fff; font-size:15px; font-weight:500; }
+  .fpbanner.on { display:flex; }
+  .fpbanner ha-icon { --mdc-icon-size:22px; animation:vcpulse 1.2s ease-in-out infinite; }
 
   .comandi { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-top:12px; }
   .cmd { display:flex; flex-direction:column; align-items:center; gap:9px; cursor:pointer; user-select:none;
@@ -248,6 +252,7 @@ class VimarVideocitofonoCard extends HTMLElement {
         sip: w.reg_sensor || base.sip,
         status: w.status_sensor || base.status,
         autostart: w.autostart || base.autostart,
+        floor_ring: w.floor_ring || base.floor_ring,
         dnd: "",
         voicemail: "",
       });
@@ -298,6 +303,7 @@ class VimarVideocitofonoCard extends HTMLElement {
           </div>
           <div class="schermo" id="schermo"></div>
           <div class="banner" id="banner"><ha-icon icon="mdi:bell-ring"></ha-icon><span>Chiamata in arrivo</span></div>
+          <div class="fpbanner" id="fpbanner"><ha-icon icon="mdi:doorbell"></ha-icon><span>Fuoriporta</span></div>
           ${comandi}
           ${interr}
         </div>
@@ -358,8 +364,10 @@ class VimarVideocitofonoCard extends HTMLElement {
   // ---- video live (WebRTC) ----
   // Il player parte solo quando la card e' visibile (IntersectionObserver) E la marca/stato
   // lo vuole. Con anteprima (Dahua: flag preview_before_answer assente o true) parte subito;
-  // SENZA anteprima (Vimar: il video esiste solo in chiamata) parte solo "in conversazione"
-  // e, se non arriva il video, richiude e riapre (nuova negoziazione) per qualche tentativo.
+  // SENZA anteprima (Vimar: il video esiste solo in chiamata) parte "in conversazione" O
+  // durante l'autoaccensione (dialing: fase "monitor" ~10s, il video arriva comunque - lo
+  // chiude il VG con BYE dopo ~10s, fine normale); se non arriva il video, richiude e riapre
+  // (nuova negoziazione) per qualche tentativo.
   _previewAvail() {
     // Flag esposto dall'add-on (>=0.3.3) come attributo del sensore Stato. Assente
     // (add-on vecchio / nessun ponte) o true => anteprima presente = comportamento Dahua.
@@ -375,7 +383,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._lastPreview = res;
     return res;
   }
-  _wantPlayer() { return this._previewAvail() ? true : !!this._convActive; }
+  _wantPlayer() { return this._previewAvail() ? true : (!!this._convActive || !!this._dialing); }
   _setupLive() {
     this._stopLive();
     const vid = this._r && this._r.querySelector(".vlive");
@@ -512,7 +520,7 @@ class VimarVideocitofonoCard extends HTMLElement {
   connectedCallback() {
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
   }
-  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; }
+  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} this._fpTimer = null; } }
 
   _moreInfo(id) {
     if (!id) return;
@@ -525,6 +533,25 @@ class VimarVideocitofonoCard extends HTMLElement {
       <div class="ora">targa · ingresso</div>`;
   }
 
+  // Fuoriporta (EVENT entity, solo Vimar): banner per qualche secondo quando scatta. Lo stato
+  // dell'EVENT e' il timestamp dell'ultimo squillo -> mostro solo su un timestamp NUOVO e RECENTE
+  // (al riavvio il vecchio timestamp rifiltra come "cambio" ma non e' recente -> niente banner).
+  _checkFloor(c) {
+    const fp = c.floor_ring ? this._s(c.floor_ring) : null;
+    if (!fp || !fp.state || fp.state === "unknown" || fp.state === "unavailable") return;
+    if (fp.state === this._lastFloor) return;
+    this._lastFloor = fp.state;
+    const t = Date.parse(fp.state);
+    if (!isNaN(t) && (Date.now() - t) < 15000) this._showFloor();
+  }
+  _showFloor() {
+    const el = this._r && this._r.getElementById("fpbanner");
+    if (!el) return;
+    el.classList.add("on");
+    if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} }
+    this._fpTimer = setTimeout(() => { el.classList.remove("on"); this._fpTimer = null; }, 12000);
+  }
+
   _update() {
     if (!this._r) return;
     const c = this._eff();
@@ -532,6 +559,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     const call = this._s(c.call);
     const banner = g("banner");
     if (banner) banner.className = "banner" + (call && call.state === "on" ? " on" : "");
+    this._checkFloor(c);
 
     // Stato conversazione (add-on): disabilito Rispondi quando e' gia' "in conversazione",
     // e rimetto muto l'audio quando si torna "a riposo" (fine chiamata).
