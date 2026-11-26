@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.5";
+const VERSION = "0.3.6";
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -427,26 +427,12 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._connecting = !this._previewAvail(); // "collegamento in corso" solo dove manca l'anteprima
     this._renderConnecting();
     this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
-    if (!this._previewAvail()) { this._tries = 0; this._armWatchdog(); }
+    // Niente watchdog di chiudi-e-riapri: con la "traccia video calda" dell'add-on (Vimar,
+    // >=0.3.14) il video e' SEMPRE presente, quindi la prima sessione lo prende subito. Le
+    // vecchie riaperture lasciavano upstream webrtc:ws appesi su HA (che non li chiude) e
+    // venivano riusati senza video. L'indicatore "collegamento in corso" si spegne al primo
+    // frame (reveal) o alla chiusura.
   }
-  // Senza anteprima il video arriva solo a chi si collega a video GIA' partito: se dopo
-  // qualche secondo non ci sono frame, richiudo e riapro (rinegozio), per qualche tentativo.
-  _armWatchdog() {
-    this._clearWatchdog();
-    this._wd = setTimeout(() => {
-      this._wd = null;
-      if (!this._rtc || !this._vid || !this._wantPlayer()) return;
-      if (this._vid.videoWidth > 0) { this._connecting = false; this._renderConnecting(); return; }
-      if (this._tries >= 3) { this._connecting = false; this._renderConnecting(); return; } // basta: resta l'audio
-      this._tries++;
-      try { this._rtc.stop(); } catch (e) {}
-      this._rtc = null;
-      const cam = this._eff().camera;
-      if (cam && this._hass) this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
-      this._armWatchdog();
-    }, 5000);
-  }
-  _clearWatchdog() { if (this._wd) { try { clearTimeout(this._wd); } catch (e) {} this._wd = null; } }
   _renderConnecting() {
     const el = this._r && this._r.getElementById("conn");
     const show = (this._connecting || this._dialing) && this._vid && this._vid.videoWidth === 0;
@@ -473,7 +459,6 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (rem <= 0 && this._cdTimer) { try { clearInterval(this._cdTimer); } catch (e) {} this._cdTimer = null; }
   }
   _stopLive(keepObserver) {
-    this._clearWatchdog();
     if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
     if (this._vid) this._vid.classList.remove("on");
     this._connecting = false; this._renderConnecting();
