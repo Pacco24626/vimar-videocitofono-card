@@ -3,7 +3,28 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.6";
+const VERSION = "0.3.7";
+
+// Interruttore per-dispositivo della plancia automatica: lo stesso della scheda
+// "nexus-videocitofono-guardian" dell'integrazione Nexus Videocitofono (stessa chiave in
+// localStorage, quindi vale per questo dispositivo/indirizzo). Sta anche qui perche' la plancia
+// e' dappertutto, anche nelle dashboard fatte a mano senza la scheda del guardiano.
+const NX_GUARD_KEY = "nexus_vdc_guardian";
+const NX_GUARD_EVT = "nexus-vdc-guardian-changed";
+const DISP_INATTIVA_MS = 15000;
+const DISP_DOPO_CAMBIO_MS = 2000;
+const NX_PRESS = {
+  button: ["button", "press"], input_button: ["input_button", "press"],
+  switch: ["switch", "turn_on"], light: ["light", "turn_on"],
+  lock: ["lock", "unlock"], cover: ["cover", "open_cover"],
+  script: ["script", "turn_on"], scene: ["scene", "turn_on"],
+  automation: ["automation", "trigger"],
+};
+function nxGuardGet() { try { return localStorage.getItem(NX_GUARD_KEY) === "1"; } catch (e) { return false; } }
+function nxGuardSet(on) {
+  try { localStorage.setItem(NX_GUARD_KEY, on ? "1" : "0"); } catch (e) {}
+  try { window.dispatchEvent(new CustomEvent(NX_GUARD_EVT, { detail: { on: !!on } })); } catch (e) {}
+}
 
 const STILE = `
   ha-card { display:block; overflow:hidden; }
@@ -31,6 +52,16 @@ const STILE = `
   .chip.ko .pallino { background:var(--vc-rosso); }
   .chip.att { color:var(--vc-ambra); border-color:var(--vc-ambra); }
   .chip.att .pallino { background:var(--vc-ambra); }
+  .testa-dx { display:flex; align-items:center; gap:8px; }
+  .disp { width:30px; height:30px; border-radius:50%; display:none; align-items:center; justify-content:center; cursor:pointer;
+          background:var(--vc-riquadro); border:1px solid var(--vc-bordo); color:var(--vc-grigio-chiaro); flex:none; }
+  .disp.vis { display:inline-flex; }
+  .disp.on { color:var(--vc-verde); border-color:var(--vc-verde); }
+  .disp ha-icon { --mdc-icon-size:17px; }
+  .dispriga { display:none; margin:-2px 0 12px; }
+  .dispriga.on { display:block; }
+  .dispriga .nm2 { display:flex; flex-direction:column; gap:3px; font-size:13px; color:var(--vc-testo); padding-right:12px; }
+  .dispriga .sub { font-size:11px; color:var(--vc-grigio); line-height:1.3; }
 
   .schermo { position:relative; background:#141414; border-radius:14px; aspect-ratio:16/10;
              overflow:hidden; display:flex; align-items:center; justify-content:center; border:1px solid var(--vc-bordo); }
@@ -210,7 +241,14 @@ class VimarVideocitofonoCard extends HTMLElement {
   }
   getCardSize() { return 7; }
   _s(id) { return (this._hass && id && this._hass.states[id]) || null; }
-  _press(id) { if (id && this._hass) this._hass.callService("button", "press", { entity_id: id }); }
+  // "Premi" secondo il tipo di entita', come il guardiano e la notifica dell'integrazione:
+  // l'apriporta di un Dahua o di un'altra marca puo' essere un rele' (switch), una serratura
+  // (lock), uno script... button.press su un'entita' di un altro tipo non farebbe niente.
+  _press(id) {
+    if (!id || !this._hass) return;
+    const s = NX_PRESS[String(id).split(".")[0]] || ["button", "press"];
+    this._hass.callService(s[0], s[1], { entity_id: id });
+  }
   _toggle(id) { if (id && this._hass) this._hass.callService("switch", "toggle", { entity_id: id }); }
   // Azione del tasto primario: Rispondi (chiamata in arrivo) o Autoaccensione (a riposo).
   // La modalita' e lo stato disabilitato li calcola _update. Smuta l'audio sul gesto.
@@ -257,6 +295,19 @@ class VimarVideocitofonoCard extends HTMLElement {
         voicemail: "",
       });
     }
+    // Plancia scritta dall'integrazione nella dashboard «Videocitofono» (flag `integrazione`):
+    // le entita' le decide il pannello Configura, non la copia fatta al momento della
+    // creazione. Se il cliente cambia l'apriporta in Configura, la plancia lo segue senza
+    // toccare la dashboard. Finche' il WS non risponde (o se fallisce) resta la copia.
+    if (w && base.integrazione) {
+      return Object.assign({}, base, {
+        call: w.call_sensor || base.call,
+        answer: w.answer || "",
+        door: w.door || "",
+        hangup: w.hangup || "",
+        camera: w.camera || "",
+      });
+    }
     return base;
   }
 
@@ -299,7 +350,17 @@ class VimarVideocitofonoCard extends HTMLElement {
         <div class="corpo">
           <div class="testata">
             <h3 class="titolo">${this._esc(c.title)}</h3>
-            ${chip}
+            <div class="testa-dx">
+              ${chip}
+              <span class="disp" id="disp" role="button"><ha-icon icon="mdi:cellphone-off"></ha-icon></span>
+            </div>
+          </div>
+          <div class="dispriga" id="dispriga">
+            <div class="int" id="dispint">
+              <span class="nm2"><span>Apri il videocitofono su questo dispositivo</span>
+                <span class="sub">Quando suonano, la plancia compare qui sopra qualunque pagina. Vale solo per questo dispositivo.</span></span>
+              <span class="sw"><span class="kn"></span></span>
+            </div>
           </div>
           <div class="schermo" id="schermo"></div>
           <div class="banner" id="banner"><ha-icon icon="mdi:bell-ring"></ha-icon><span>Chiamata in arrivo</span></div>
@@ -316,7 +377,15 @@ class VimarVideocitofonoCard extends HTMLElement {
     if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); this._stopMic(); };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
     if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
+    // Interruttore per-dispositivo: l'icona apre la riga, la riga cambia l'interruttore. Due
+    // tocchi apposta: su un tablet a muro un tocco accidentale non lo spegne.
+    // La riga si richiude da sola: 2 s dopo il cambio (si vede l'esito) o dopo 15 s senza
+    // tocchi, cosi' sul tablet a muro non resta aperta sopra il monitor.
+    if (g("disp")) g("disp").onclick = () => { this._apriDisp(!this._dispOpen, DISP_INATTIVA_MS); };
+    if (g("dispint")) g("dispint").onclick = () => { nxGuardSet(!nxGuardGet()); this._apriDisp(true, DISP_DOPO_CAMBIO_MS); };
     this._r = r;
+    this._renderDisp();
+    this._listenGuard();
     this._buildScreen();
     this._built = true;
   }
@@ -502,10 +571,58 @@ class VimarVideocitofonoCard extends HTMLElement {
     const tx = el.querySelector("#mictxt");
     if (tx) tx.textContent = this._micMuted ? "microfono muto" : "microfono acceso";
   }
+  // Icona e riga dell'interruttore per-dispositivo. L'icona compare solo se il guardiano
+  // dell'integrazione e' caricato: senza, l'interruttore non aprirebbe niente. Si controlla a
+  // ogni aggiornamento perche' guardiano e card si caricano in ordine non garantito.
+  _renderDisp() {
+    const r = this._r;
+    if (!r) return;
+    const vis = !!window.__nexusVdcGuardian;
+    const on = nxGuardGet();
+    const btn = r.getElementById("disp");
+    if (btn) {
+      btn.className = "disp" + (vis ? " vis" : "") + (on ? " on" : "");
+      const want = on ? "mdi:cellphone-check" : "mdi:cellphone-off";
+      const ic = btn.querySelector("ha-icon");
+      if (ic && ic.getAttribute("icon") !== want) ic.setAttribute("icon", want);
+      btn.title = on ? "Plancia automatica attiva su questo dispositivo" : "Plancia automatica non attiva su questo dispositivo";
+    }
+    const riga = r.getElementById("dispriga");
+    if (riga) riga.className = "dispriga" + (vis && this._dispOpen ? " on" : "");
+    const sw = r.getElementById("dispint");
+    if (sw) sw.className = "int" + (on ? " on" : "");
+  }
+  // Apre o chiude la riga; se resta aperta, la richiude da sola dopo `ms`.
+  _apriDisp(aperta, ms) {
+    this._fermaDisp();
+    this._dispOpen = !!aperta;
+    this._renderDisp();
+    if (this._dispOpen && ms) {
+      this._dispTimer = setTimeout(() => { this._dispTimer = null; this._dispOpen = false; this._renderDisp(); }, ms);
+    }
+  }
+  _fermaDisp() {
+    if (this._dispTimer) { clearTimeout(this._dispTimer); this._dispTimer = null; }
+  }
+  // Allineata a chi cambia l'interruttore altrove: la scheda del guardiano sulla stessa pagina
+  // (evento) o un'altra scheda del browser sullo stesso indirizzo (storage).
+  _listenGuard() {
+    if (this._onGuard) return;
+    this._onGuard = () => this._renderDisp();
+    window.addEventListener(NX_GUARD_EVT, this._onGuard);
+    window.addEventListener("storage", this._onGuard);
+  }
+  _unlistenGuard() {
+    if (!this._onGuard) return;
+    window.removeEventListener(NX_GUARD_EVT, this._onGuard);
+    window.removeEventListener("storage", this._onGuard);
+    this._onGuard = null;
+  }
   connectedCallback() {
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
+    if (this._built) { this._renderDisp(); this._listenGuard(); }
   }
-  disconnectedCallback() { this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} this._fpTimer = null; } }
+  disconnectedCallback() { this._unlistenGuard(); if (this._dispTimer) { this._fermaDisp(); this._dispOpen = false; } this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} this._fpTimer = null; } }
 
   _moreInfo(id) {
     if (!id) return;
@@ -618,6 +735,7 @@ class VimarVideocitofonoCard extends HTMLElement {
       chip.className = cls;
       const ct = g("chiptxt"); if (ct) ct.textContent = txt;
     }
+    this._renderDisp();
   }
 
   _esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
