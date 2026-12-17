@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.7";
+const VERSION = "0.3.8";
 
 // Interruttore per-dispositivo della plancia automatica: lo stesso della scheda
 // "nexus-videocitofono-guardian" dell'integrazione Nexus Videocitofono (stessa chiave in
@@ -13,6 +13,19 @@ const NX_GUARD_KEY = "nexus_vdc_guardian";
 const NX_GUARD_EVT = "nexus-vdc-guardian-changed";
 const DISP_INATTIVA_MS = 15000;
 const DISP_DOPO_CAMBIO_MS = 2000;
+// Microfono chiesto con Rispondi/Autoaccensione ma collegamento non ancora aperto (Vimar): parte
+// quando il collegamento si apre, solo entro questi tempi dal tocco. Aperto una volta, nella
+// stessa conversazione si riapre anche dopo (card uscita e rientrata, Stato con un vuoto).
+const NX_MIC_WAIT_MS = 30000;
+const NX_MIC_AUTOSTART_MS = 10000;
+// Card staccata e riattaccata entro questo tempo (colonne della vista ridisposte): senza sensore
+// Stato la richiesta del microfono resta valida.
+const NX_RELAYOUT_MS = 2000;
+// Card staccata con qualcosa in sospeso: lo Stato si guarda ogni NX_DETACH_POLL_MS finche' c'e' una
+// chiamata in corso; senza (a riposo, vuoto) al massimo per NX_DETACH_WATCH_MS dal distacco o
+// dall'ultima volta che la chiamata si e' vista in corso (vedi _watchDetached).
+const NX_DETACH_POLL_MS = 500;
+const NX_DETACH_WATCH_MS = 600000;
 const NX_PRESS = {
   button: ["button", "press"], input_button: ["input_button", "press"],
   switch: ["switch", "turn_on"], light: ["light", "turn_on"],
@@ -182,23 +195,36 @@ function nxStartWebRTC(hass, entityId, videoEl, onFail) {
   // Microfono (audio a due vie). startMic() va chiamata SU UN GESTO UTENTE (Rispondi/
   // Autoaccensione) perche' getUserMedia chiede il permesso e lo sblocco autoplay. Con
   // echoCancellation/noiseSuppression/autoGainControl (tablet a muro = altoparlante + mic aperti).
+  // Esito: true = microfono aperto, false = negato/assente, null = annullato (stopMic/stop
+  // mentre si aspettava il permesso).
+  H.micGen = 0;
   H.startMic = () => {
     if (H.micStream) return Promise.resolve(true);
+    // Richiesta gia' in corso (doppio tocco): la stessa, non una seconda traccia che resterebbe
+    // aperta anche dopo Riaggancia.
+    if (H.micPending) return H.micPending;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return Promise.resolve(false);
-    return navigator.mediaDevices.getUserMedia({
+    const gen = H.micGen;
+    const p = navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     }).then((ms) => {
-      if (H.stopped) { try { ms.getTracks().forEach((t) => t.stop()); } catch (e) {} return false; }
+      if (H.micPending === p) H.micPending = null;
+      // Riaggancia, fine chiamata o player chiuso mentre si aspettava il permesso: niente microfono.
+      if (H.stopped || gen !== H.micGen) { try { ms.getTracks().forEach((t) => t.stop()); } catch (e) {} return null; }
       H.micStream = ms;
       const tr = ms.getAudioTracks()[0];
       if (tr && H.audioSender) { try { H.audioSender.replaceTrack(tr); } catch (e) {} }
       return true;
-    }).catch(() => false);
+    }).catch(() => { if (H.micPending === p) H.micPending = null; return false; });
+    H.micPending = p;
+    return p;
   };
   H.setMicMuted = (muted) => {
     if (H.micStream) H.micStream.getAudioTracks().forEach((t) => { t.enabled = !muted; });
   };
   H.stopMic = () => {
+    H.micGen++;
+    H.micPending = null;
     if (H.micStream) { try { H.micStream.getTracks().forEach((t) => t.stop()); } catch (e) {} H.micStream = null; }
     if (H.audioSender) { try { H.audioSender.replaceTrack(null); } catch (e) {} }
   };
@@ -257,8 +283,27 @@ class VimarVideocitofonoCard extends HTMLElement {
     const c = this._eff();
     const id = this._primaryMode === "autostart" ? c.autostart : c.answer;
     // Rispondi/Autoaccensione = conversazione bidirezionale: audio targa ON + microfono ON
-    // subito (niente "premi per parlare"). getUserMedia chiesto qui perche' e' un gesto utente.
-    if (id) { this._press(id); this._setAudio(true); this._startMic(); }
+    // subito (niente "premi per parlare"). Il <video> si smuta e si avvia DENTRO il tocco: lo
+    // sblocco dell'audio vale per quell'elemento, anche se il video arriva dopo (Vimar senza
+    // anteprima: il collegamento si apre solo "in conversazione"). Il microfono parte appena
+    // c'e' il collegamento (vedi _startMic e _startLive).
+    if (!id) return;
+    // Doppio tocco: una sola pressione (lo stato del tasto si aggiorna solo al giro dopo di HA).
+    const ora = Date.now();
+    if (ora - (this._lastPrimary || 0) < 1500) return;
+    this._lastPrimary = ora;
+    this._press(id);
+    this._setAudio(true);
+    if (this._vid && this._vid.play) {
+      try { const p = this._vid.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    }
+    this._micWanted = true;
+    this._micWantedAt = ora;
+    this._micWantedMode = this._primaryMode;
+    this._micOpened = false;
+    this._micMuteChoice = false; // Rispondi = microfono acceso, anche se prima era stato messo muto
+    this._detached = null; // tocco di adesso: vale per la chiamata di adesso
+    this._startMic();
   }
 
   // Config dell'integrazione via WS (presente solo se Nexus Videocitofono e' installata).
@@ -374,7 +419,7 @@ class VimarVideocitofonoCard extends HTMLElement {
     // l'audio sul gesto utente (l'autoplay parte muto). Riaggancia rimuta.
     if ((c.answer || c.autostart) && g("answer")) g("answer").onclick = () => this._primaryAction();
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
-    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); this._stopMic(); };
+    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); this._stopMic(); this._lastPrimary = 0; };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
     if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
     // Interruttore per-dispositivo: l'icona apre la riga, la riga cambia l'interruttore. Due
@@ -488,7 +533,12 @@ class VimarVideocitofonoCard extends HTMLElement {
   _syncPlayer() {
     if (!this._vid) return;
     if (this._ioVisible && this._wantPlayer()) this._startLive();
-    else this._stopLive(true);
+    else {
+      // Senza sensore Stato la card non sa se la chiamata e' finita: uscita dalla vista, al
+      // rientro il microfono non si riapre da solo (si ritocca Rispondi).
+      if (this._rtc && !this._s(this._eff().status)) this._micForget();
+      this._stopLive(true);
+    }
   }
   _startLive() {
     const cam = this._eff().camera;
@@ -496,6 +546,9 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._connecting = !this._previewAvail(); // "collegamento in corso" solo dove manca l'anteprima
     this._renderConnecting();
     this._rtc = nxStartWebRTC(this._hass, cam, this._vid, () => {});
+    // Rispondi/Autoaccensione toccato prima che ci fosse il collegamento (Vimar: si apre a
+    // "in conversazione"/"autoaccensione..."), o player riaperto nella stessa conversazione.
+    if (this._micMayOpen()) this._startMic();
     // Niente watchdog di chiudi-e-riapri: con la "traccia video calda" dell'add-on (Vimar,
     // >=0.3.14) il video e' SEMPRE presente, quindi la prima sessione lo prende subito. Le
     // vecchie riaperture lasciavano upstream webrtc:ws appesi su HA (che non li chiude) e
@@ -529,9 +582,14 @@ class VimarVideocitofonoCard extends HTMLElement {
   }
   _stopLive(keepObserver) {
     if (this._rtc) { try { this._rtc.stop(); } catch (e) {} this._rtc = null; }
+    // Col collegamento si chiude anche il microfono: l'indicatore deve dirlo (la richiesta resta,
+    // vedi _micMayOpen, per riaprirlo nella stessa conversazione).
+    if (this._micActive || this._micMuted) { this._micActive = false; this._micMuted = false; this._renderMic(); }
     if (this._vid) this._vid.classList.remove("on");
     this._connecting = false; this._renderConnecting();
-    if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; }
+    // Senza observer la visibilita' non si sa piu': un hass consegnato a card staccata non deve
+    // aprire un collegamento (lo riapre l'observer nuovo, vedi _setupLive).
+    if (!keepObserver && this._io) { try { this._io.disconnect(); } catch (e) {} this._io = null; this._ioVisible = false; }
   }
   // Audio della targa: il <video> parte muto (l'autoplay muto non viene bloccato);
   // si smuta solo su un gesto utente (Rispondi o il bottone altoparlante) e si rimuta
@@ -550,15 +608,146 @@ class VimarVideocitofonoCard extends HTMLElement {
   // NB: da provare alla targa; richiede app Companion/https. Il mic parte ACCESO alla risposta
   // e si puo' silenziare col suo tasto (rumore in stanza); si chiude a fine conversazione.
   _startMic() {
+    // Senza collegamento (Vimar prima di "in conversazione") il microfono si chiede quando si
+    // apre: _startLive lo riprende (_micWanted). Prima della 0.3.8 qui il microfono non partiva.
     if (!this._rtc || !this._rtc.startMic) return;
-    this._rtc.startMic().then((ok) => { this._micActive = !!ok; this._micMuted = false; this._renderMic(); });
+    const rtc = this._rtc;
+    if (rtc.micPending) return; // gia' chiesto (permesso a schermo): aspetta quell'esito
+    // Richieste in attesa dell'esito, anche su un player gia' chiuso (permesso ancora a schermo):
+    // finche' ce n'e' una, decide il suo esito (vedi _resync e _update).
+    this._micAsks = (this._micAsks || 0) + 1;
+    rtc.startMic().then((ok) => {
+      this._micAsks = Math.max(0, (this._micAsks || 0) - 1);
+      // Permesso negato, prompt chiuso o niente microfono: non si riprova da soli.
+      if (ok === false) this._micForget();
+      // Annullata (player chiuso col permesso a schermo) DOPO il "Consenti": il tocco resta valido.
+      else if (ok === null) { if (this._micWanted) this._micOpened = true; }
+      else this._micOpened = true;
+      if (rtc !== this._rtc) {
+        // Player gia' chiuso (l'indicatore l'ha spento _stopLive); se se n'e' aperto un altro
+        // nella stessa chiamata, il microfono si riprende li'.
+        if (ok === null && this._rtc && !this._micActive && this._micMayOpen()) this._startMic();
+        return;
+      }
+      // Traccia nuova: riprende la scelta del muto fatta in questa chiamata (nasce acceso).
+      if (ok) { this._micMuted = !!this._micMuteChoice; if (rtc.setMicMuted) rtc.setMicMuted(this._micMuted); }
+      this._micActive = !!rtc.micStream;
+      this._renderMic();
+    });
+  }
+  _micForget() { this._micWanted = false; this._micOpened = false; this._micMuteChoice = false; }
+  // Il microfono si apre senza un tocco ADESSO solo per la chiamata in cui si e' toccato: finche'
+  // non si e' aperto, entro il tempo dal tocco; aperto una volta, di nuovo nella stessa
+  // conversazione (con lo Stato: "in conversazione"/"autoaccensione..."). Mai con la card appena
+  // riattaccata e non ancora riallineata (_resync).
+  _micMayOpen() {
+    if (!this._micWanted || this._detached) return false;
+    if (this._micOpened) return this._s(this._eff().status) ? !!(this._convActive || this._dialing) : true;
+    const ttl = this._micWantedMode === "autostart" ? NX_MIC_AUTOSTART_MS : NX_MIC_WAIT_MS;
+    return Date.now() - (this._micWantedAt || 0) < ttl;
+  }
+  // Categoria dello Stato del ponte; "" = vuoto (unavailable/unknown) o nessuno Stato.
+  _statoCat(st) {
+    const s = st ? String(st.state || "").toLowerCase() : "";
+    if (!s || s === "unavailable" || s === "unknown") return "";
+    if (/convers/.test(s)) return "conv";
+    if (/arrivo/.test(s)) return "ring";
+    if (/autoaccens/.test(s) || (st.attributes && st.attributes.dialing)) return "dial";
+    if (/riposo|idle/.test(s)) return "rest";
+    return "altro";
+  }
+  // Card riattaccata (cambio vista, colonne ridisposte): la chiamata in cui si era toccato e'
+  // ancora questa? Una vista staccata non riceve aggiornamenti: se mentre era staccata si e' visto
+  // finire la chiamata (_watchDetached), vale come per la card rimasta attaccata a "a riposo".
+  // Altrimenti lo Stato di adesso si legge dall'hass della pagina (sempre aggiornato) e si decide
+  // subito. Stessa chiamata: Stato invariato, oppure "in conversazione" cominciata subito dopo il
+  // distacco, con l'origine della "chiamata in arrivo"/"autoaccensione..." di allora (un "a riposo"
+  // brevissimo puo' sfuggire all'osservazione: senza questi limiti la conversazione di un altro,
+  // piu' tardi, sembrerebbe la stessa). Altrimenti (suonata nuova, o un vuoto dello Stato mentre era
+  // staccata: non si sa se e' la stessa) niente microfono senza un tocco. L'audio della targa resta
+  // com'era, salvo a una chiamata finita o a una fase che non puo' essere della stessa chiamata
+  // (conversazione -> suonata). Senza Stato, o senza l'hass della pagina (fuori dal frontend quello
+  // della card e' fermo al distacco), vale solo un riattacco rapido.
+  _resync() {
+    const d = this._detached;
+    if (!d || !this.isConnected) return;
+    this._unwatchDetached();
+    if (d.fine) {
+      this._detached = null;
+      if (this._audioOn) this._setAudio(false);
+      this._micForget();
+      return;
+    }
+    const ha = document.querySelector("home-assistant");
+    const hs = (ha && ha.hass && ha.hass.states) ? ha.hass : null;
+    if (!d.stato || !hs) {
+      this._detached = null;
+      if (Date.now() - d.at > NX_RELAYOUT_MS) this._micForget();
+      return;
+    }
+    const id = this._eff().status;
+    const st = (id && hs.states[id]) || null;
+    const cat = this._statoCat(st);
+    if (st && !cat) return; // Stato in un vuoto adesso: si decide quando torna
+    this._detached = null;
+    const lc = st ? st.last_changed || null : null;
+    let stessa = !!st && lc === d.lc;
+    if (!stessa && cat === "conv" && (d.cat === "ring" || d.cat === "dial")) {
+      // Inizio della conversazione rispetto al distacco: differenze sullo stesso orologio (del
+      // server fra i last_changed, del dispositivo fra visto e distacco). Visto in ritardo (card
+      // aperta a Stato gia' cambiato) = conto piu' lungo: si sbaglia solo verso il microfono chiuso.
+      const dopo = Date.parse(lc) - Date.parse(d.lc) - (d.at - d.seen);
+      const o = st.attributes && st.attributes.origin;
+      const dial = d.cat === "dial";
+      stessa = (!o || o === (dial ? "monitor" : "incoming")) && dopo <= (dial ? NX_MIC_AUTOSTART_MS : NX_MIC_WAIT_MS);
+    }
+    if (stessa && cat === "conv" && this._micWanted && !this._micOpened && !this._micAsks) {
+      // Vimar: il microfono si apre quando comincia la conversazione. Se e' cominciata entro il
+      // tempo dal tocco, a card attaccata si sarebbe aperto allora: vale come aperto (stesso conto).
+      // Con un permesso ancora a schermo invece decide il suo esito (Consenti = aperto).
+      const ttl = this._micWantedMode === "autostart" ? NX_MIC_AUTOSTART_MS : NX_MIC_WAIT_MS;
+      const dalTocco = Date.parse(lc) - Date.parse(d.lc) - ((this._micWantedAt || 0) - d.seen);
+      if (dalTocco < ttl) this._micOpened = true;
+    }
+    if (!stessa) {
+      this._micForget();
+      const attiva = d.cat === "conv" || d.cat === "ring" || d.cat === "dial";
+      if ((cat === "ring" || cat === "dial") && attiva && cat !== d.cat && this._audioOn) this._setAudio(false);
+    }
+  }
+  // Card staccata con qualcosa in sospeso (microfono chiesto, audio della targa acceso): una vista
+  // staccata non riceve aggiornamenti, quindi lo Stato si guarda nell'hass della pagina. Serve solo
+  // sapere se la chiamata FINISCE ("a riposo" dopo una fase attiva, vista al distacco o dopo): fra
+  // due chiamate c'e' sempre un "a riposo". Si smette al riattacco, a chiamata finita o, con lo
+  // Stato a riposo o in un vuoto per NX_DETACH_WATCH_MS dal distacco o dall'ultima lettura di una
+  // chiamata in corso (una conversazione puo' durare di piu': talk_timeout_s 0 = nessun limite);
+  // poi decidono le regole di _resync.
+  _watchDetached() {
+    this._unwatchDetached();
+    const d = this._detached;
+    if (!d || !d.stato || !(this._micWanted || this._audioOn)) return;
+    const id = this._eff().status;
+    this._detTimer = setInterval(() => {
+      if (this._detached !== d) { this._unwatchDetached(); return; }
+      const ha = document.querySelector("home-assistant");
+      const st = (id && ha && ha.hass && ha.hass.states) ? ha.hass.states[id] : null;
+      const cat = this._statoCat(st);
+      if (cat === "ring" || cat === "dial" || cat === "conv") { d.attiva = true; d.attivaAt = Date.now(); }
+      else if (cat === "rest" && d.attiva) { d.fine = true; this._unwatchDetached(); }
+      else if (Date.now() - (d.attivaAt || d.at) > NX_DETACH_WATCH_MS) this._unwatchDetached();
+    }, NX_DETACH_POLL_MS);
+  }
+  _unwatchDetached() {
+    if (this._detTimer) { clearInterval(this._detTimer); this._detTimer = null; }
   }
   _setMicMuted(m) {
     this._micMuted = !!m;
+    this._micMuteChoice = this._micMuted; // resta anche se il player si chiude e si riapre
     if (this._rtc && this._rtc.setMicMuted) this._rtc.setMicMuted(this._micMuted);
     this._renderMic();
   }
   _stopMic() {
+    this._micForget();
     if (this._rtc && this._rtc.stopMic) this._rtc.stopMic();
     this._micActive = false; this._micMuted = false; this._renderMic();
   }
@@ -619,10 +808,22 @@ class VimarVideocitofonoCard extends HTMLElement {
     this._onGuard = null;
   }
   connectedCallback() {
+    this._resync();
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
     if (this._built) { this._renderDisp(); this._listenGuard(); }
   }
-  disconnectedCallback() { this._unlistenGuard(); if (this._dispTimer) { this._fermaDisp(); this._dispOpen = false; } this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} this._fpTimer = null; } }
+  disconnectedCallback() {
+    // La richiesta del microfono resta: al riattacco _resync decide se e' la stessa chiamata.
+    // Dello Stato si tiene l'ultimo valore noto (non un vuoto), quando e' cambiato e quando la card
+    // l'ha visto.
+    if (!this._detached) {
+      const st = this._s(this._eff().status);
+      const cat = this._lastCat || "";
+      this._detached = { stato: !!st, cat, lc: this._lastLc || null, seen: this._lastSeen, at: Date.now(), attiva: cat === "conv" || cat === "ring" || cat === "dial", fine: false };
+    }
+    // Anche se era gia' staccata (riattaccata con lo Stato in un vuoto, poi di nuovo staccata).
+    this._watchDetached();
+    this._unlistenGuard(); if (this._dispTimer) { this._fermaDisp(); this._dispOpen = false; } this._stopLive(); this._stopCountdown(); this._cdActive = false; this._micActive = false; this._micMuted = false; this._renderMic(); if (this._fpTimer) { try { clearTimeout(this._fpTimer); } catch (e) {} this._fpTimer = null; } }
 
   _moreInfo(id) {
     if (!id) return;
@@ -677,12 +878,15 @@ class VimarVideocitofonoCard extends HTMLElement {
     // espone; disabilitato in conversazione o durante "autoaccensione...". A riposo senza
     // Autoaccensione resta "Rispondi" grigio. Senza sensore Stato (non-add-on) Rispondi attivo.
     const ans = g("answer");
-    if (ans) {
+    // Stato sconosciuto/non disponibile (il ponte perde un attimo l'MQTT): il tasto resta com'era,
+    // non diventa "Autoaccensione" durante una suonata.
+    const statoIgnoto = !!stEnt && (sState === "unavailable" || sState === "unknown" || sState === "");
+    if (ans && !(statoIgnoto && this._primaryMode)) {
       let label = "Rispondi", icon = "mdi:phone", mode = "answer", disabled = false;
-      if (ringing) { /* Rispondi attivo */ }
+      if (ringing) { disabled = !c.answer; /* Rispondi attivo (se c'e' un'entita' da premere) */ }
       else if (this._convActive || dialing) { disabled = true; }
       else if (c.autostart) { label = "Autoaccensione"; icon = "mdi:phone-outgoing"; mode = "autostart"; }
-      else if (stEnt) { disabled = true; }
+      else if (stEnt || !c.answer) { disabled = true; }
       this._primaryMode = mode;
       this._primaryDisabled = disabled;
       ans.classList.toggle("disab", disabled);
@@ -694,15 +898,46 @@ class VimarVideocitofonoCard extends HTMLElement {
     // aggiornamento (_update gira a ogni cambio di stato di qualunque entita'): cosi' il tasto
     // altoparlante resta padrone a riposo. Flag STICKY: robusto anche se lo Stato passa per
     // unavailable/unknown prima di "a riposo" (uno stato intermedio non perde la transizione).
+    // Richiesta del microfono: vale per la chiamata in cui si e' toccato. Si azzera a una suonata
+    // nuova e alla fine della chiamata, NON a ogni aggiornamento "a riposo": l'Autoaccensione si
+    // tocca proprio a riposo, e HA scrive lo stato del tasto prima che il ponte cambi lo Stato.
+    const cat = this._statoCat(stEnt);
+    if (cat) {
+      const lc = stEnt.last_changed || null;
+      if (lc !== this._lastLc) this._lastSeen = Date.now();
+      this._lastCat = cat; this._lastLc = lc;
+    }
+    this._resync();
+    // Suonata NUOVA (fronte di salita, ignorando i vuoti unavailable/unknown): una richiesta di
+    // prima (Autoaccensione, chiamata precedente) non vale; Rispondi si tocca solo dopo. Fronte
+    // solo da uno Stato gia' visto "non in arrivo": il primo giro con la configurazione di default
+    // (lo Stato arriva dopo, col WS dell'integrazione) non cancella un tocco appena fatto. Se la
+    // chiamata di prima non si e' vista finire (da una fase attiva alla suonata attraverso un vuoto
+    // dello Stato: il ponte rifiuta una seconda chiamata), si fa come a "a riposo": audio della
+    // targa spento e microfono chiuso.
+    if (ringing && this._prevRinging === false) {
+      if (this._wasActive) { if (this._audioOn) this._setAudio(false); this._stopMic(); }
+      else this._micForget();
+      this._lastPrimary = 0;
+    }
+    if (stEnt && !statoIgnoto) this._prevRinging = ringing;
     if (ringing || this._convActive || dialing) this._wasActive = true;
     if (atRest) {
       if (this._wasActive) {
         if (this._audioOn) this._setAudio(false);
-        if (this._micActive) this._stopMic(); // chiudi il microfono a fine conversazione
+        // Chiude il microfono a fine conversazione, anche se il permesso e' ancora in attesa.
+        this._stopMic();
       }
       this._wasActive = false;
     }
     this._syncPlayer(); // marche senza anteprima: apre il player all'inizio conversazione, chiude a riposo
+    // Conversazione cominciata entro il tempo dal tocco con la card fuori schermo (nessun player,
+    // nessun permesso in attesa): a schermo il microfono si sarebbe aperto allora, quindi vale come
+    // aperto (come in _resync). Con un permesso ancora a schermo decide il suo esito.
+    if (this._convActive && !this._rtc && !this._micAsks && this._micWanted && !this._micOpened && this._micMayOpen()) this._micOpened = true;
+    // Player gia' aperto senza microfono ma nella chiamata in cui si e' toccato (card riattaccata e
+    // riallineata solo ora, Stato tornato dopo un vuoto): lo riapre.
+    if (this._rtc && !this._micActive && this._micMayOpen()) this._startMic();
     // Conto alla rovescia della durata massima (talk_timeout_s dal WS). Card-side: parte da
     // quando la card VEDE iniziare la conversazione, quindi e' approssimato se la plancia si apre
     // a chiamata gia' in corso. 0 = nessun limite -> niente conto alla rovescia.

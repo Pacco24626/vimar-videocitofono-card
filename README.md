@@ -68,6 +68,29 @@ Rispondi, Apriporta e Riaggancia funzionano anche quando l'entità non è un `bu
 `script`, una `scene` o un'automazione. È lo stesso comportamento della notifica
 dell'integrazione.
 
+### Microfono su Vimar (dalla 0.3.8)
+
+Su Vimar il video della targa arriva solo in conversazione: toccando **Rispondi** (o
+**Autoaccensione**) il microfono parte appena si apre il collegamento. Prima della 0.3.8
+restava spento e la conversazione era a una via.
+
+Il microfono si apre solo per la chiamata in cui si è toccato: se il collegamento non arriva
+entro 30 s da Rispondi (10 s da Autoaccensione) non parte più da solo. Nella stessa
+conversazione si riapre se la card esce dallo schermo e rientra, o se si cambia vista nella
+stessa plancia e si torna, e resta muto se lo si era messo muto (serve il sensore Stato del
+ponte: senza, si ritocca Rispondi). Uscendo invece dalla plancia, salvo la Panoramica, la
+card riparte da capo (la plancia «Videocitofono» creata dall'integrazione ha una sola vista):
+al ritorno, in quella conversazione, il microfono resta chiuso e si può riaccendere solo
+l'altoparlante. Se si cambia vista subito dopo Rispondi, prima che la conversazione
+cominci, al ritorno si riapre se la conversazione è cominciata entro quei 30 s (10 s).
+Se la chiamata finisce mentre si è su un'altra vista, al ritorno il microfono resta chiuso e
+l'audio della targa è spento, come se la card fosse rimasta a schermo. Se si cambia vista
+durante la conversazione e intanto lo Stato del ponte resta un attimo non disponibile, al
+ritorno il microfono resta chiuso: non si può sapere se la chiamata è ancora quella; se lo
+Stato resta non disponibile per 10 minuti o più, anche l'audio della targa resta com'era. Si
+chiude con Riaggancia e a fine chiamata, anche se il permesso del microfono era ancora a
+schermo.
+
 ### Note
 - Il **video** si accende dove c'e' il VG videocitofonia (01415); altrove il riquadro resta un
   segnaposto. Le funzioni di controllo si attivano una volta associato il monitor al VG.
