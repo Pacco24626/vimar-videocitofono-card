@@ -91,7 +91,10 @@ durante la conversazione e intanto lo Stato del ponte resta un attimo non dispon
 ritorno il microfono resta chiuso: non si può sapere se la chiamata è ancora quella; se lo
 Stato resta non disponibile per 10 minuti o più, anche l'audio della targa resta com'era. Si
 chiude con Riaggancia e a fine chiamata, anche se il permesso del microfono era ancora a
-schermo.
+schermo. Dalla 0.3.10, dopo un Riaggancia premuto altrove (riquadro della chiamata, notifica,
+un altro dispositivo) una card che torna non riapre più microfono e audio nella conversazione
+che si sta chiudendo: lo vede dall'ora dell'ultima pressione del tasto Riaggancia, quando è un
+pulsante (button) di Home Assistant, premuto da meno di un minuto.
 
 ### Note
 - Il **video** si accende dove c'e' il VG videocitofonia (01415); altrove il riquadro resta un

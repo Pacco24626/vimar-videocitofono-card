@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.9";
+const VERSION = "0.3.10";
 
 // Interruttore per-dispositivo della plancia automatica: lo stesso della scheda
 // "nexus-videocitofono-guardian" dell'integrazione Nexus Videocitofono (stessa chiave in
@@ -26,6 +26,9 @@ const NX_RELAYOUT_MS = 2000;
 // dall'ultima volta che la chiamata si e' vista in corso (vedi _watchDetached).
 const NX_DETACH_POLL_MS = 500;
 const NX_DETACH_WATCH_MS = 600000;
+// Riaggancia premuto altrove (vedi _riagganciata): conta solo una pressione di adesso, entro questo
+// tempo dall'ora del dispositivo, in avanti o indietro.
+const NX_RIAGG_MS = 60000;
 // Microfono aperto in conversazione su una card che lascia la pagina: uscendo dalla plancia e
 // tornando Lovelace crea una card NUOVA (salvo i pannelli che tiene in memoria, come la
 // Panoramica). La card nuova lo riprende, col muto scelto, e riaccende l'audio della targa se era
@@ -649,11 +652,22 @@ class VimarVideocitofonoCard extends HTMLElement {
     const m = NX_MIC_MEMO[sid];
     if (!m) return;
     delete NX_MIC_MEMO[sid];
-    if (cat === "conv" && m.lc === (st.last_changed || null) && !this._micWanted) {
+    if (cat === "conv" && m.lc === (st.last_changed || null) && !this._micWanted && !this._riagganciata(hs, st)) {
       this._micWanted = true; this._micOpened = true; this._micMuteChoice = m.muted;
       this._micWantedMode = m.mode; this._micWantedAt = m.at;
       if (m.audio) this._riprendiAudio();
     }
+  }
+  // Riaggancia premuto (qui, nel riquadro del guardiano, dalla notifica, su un altro dispositivo) dopo
+  // l'inizio della fase attuale dello Stato: la conversazione sta finendo, nessuno la riprende. Lo
+  // stato di un button e' l'ora dell'ultima pressione (orologio di HA, come last_changed).
+  _riagganciata(hs, st) {
+    const id = this._eff().hangup;
+    const b = (id && hs && hs.states && hs.states[id]) || null;
+    const t = b ? Date.parse(b.state) : NaN;
+    // Solo una pressione di adesso: una "nel futuro" (orologio di HA tornato indietro dopo la
+    // pressione) o vecchia (pressione che non ha chiuso la chiamata) non conta.
+    return !!st && !isNaN(t) && t >= Date.parse(st.last_changed) && Math.abs(Date.now() - t) < NX_RIAGG_MS;
   }
   // ---- microfono (audio a due vie) ----
   // NB: da provare alla targa; richiede app Companion/https. Il mic parte ACCESO alla risposta
@@ -765,6 +779,10 @@ class VimarVideocitofonoCard extends HTMLElement {
       const ttl = this._micWantedMode === "autostart" ? NX_MIC_AUTOSTART_MS : NX_MIC_WAIT_MS;
       const dalTocco = Date.parse(lc) - Date.parse(d.lc) - ((this._micWantedAt || 0) - d.seen);
       if (dalTocco < ttl) this._micOpened = true;
+    }
+    if (stessa && cat !== "rest" && this._riagganciata(hs, st)) {
+      stessa = false;
+      if (this._audioOn) this._setAudio(false);
     }
     if (!stessa) {
       this._micForget();
