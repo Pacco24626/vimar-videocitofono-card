@@ -3,7 +3,7 @@
  * Monitor targa + Rispondi / Apriporta / Riaggancia + Non disturbare / Videosegreteria + stato SIP.
  * File singolo, custom element vanilla. Nessun build. Compatibile tema chiaro e scuro.
  */
-const VERSION = "0.3.8";
+const VERSION = "0.3.9";
 
 // Interruttore per-dispositivo della plancia automatica: lo stesso della scheda
 // "nexus-videocitofono-guardian" dell'integrazione Nexus Videocitofono (stessa chiave in
@@ -26,6 +26,13 @@ const NX_RELAYOUT_MS = 2000;
 // dall'ultima volta che la chiamata si e' vista in corso (vedi _watchDetached).
 const NX_DETACH_POLL_MS = 500;
 const NX_DETACH_WATCH_MS = 600000;
+// Microfono aperto in conversazione su una card che lascia la pagina: uscendo dalla plancia e
+// tornando Lovelace crea una card NUOVA (salvo i pannelli che tiene in memoria, come la
+// Panoramica). La card nuova lo riprende, col muto scelto, e riaccende l'audio della targa se era
+// acceso, se lo Stato e' ancora la stessa conversazione (stesso last_changed: un vuoto o una fase
+// nuova lo cambiano). Uno per sensore Stato, solo in questa pagina (ricaricandola si riparte
+// da capo).
+const NX_MIC_MEMO = {};
 const NX_PRESS = {
   button: ["button", "press"], input_button: ["input_button", "press"],
   switch: ["switch", "turn_on"], light: ["light", "turn_on"],
@@ -308,13 +315,15 @@ class VimarVideocitofonoCard extends HTMLElement {
 
   // Config dell'integrazione via WS (presente solo se Nexus Videocitofono e' installata).
   // Al ritorno ricostruisco: entita' e camera possono cambiare.
+  // Senza risposta (integrazione assente) la config resta lo YAML: un giro di _update per il
+  // promemoria del microfono, che aspetta la config definitiva (vedi _leggiMemo).
   _fetchWs() {
-    if (!this._hass || !this._hass.callWS) return;
+    if (!this._hass || !this._hass.callWS) { this._ws = null; return; }
     this._hass.callWS({ type: "nexus_videocitofono/config" }).then((cfg) => {
       this._ws = cfg || null;
       if (this._built) { this._built = false; this._stopLive(); }
       if (this._hass) { this._build(); this._update(); }
-    }).catch(() => { this._ws = null; });
+    }).catch(() => { this._ws = null; if (this._hass && this._built) this._update(); });
   }
 
   // Config EFFETTIVA: lo YAML della card, salvo quando l'integrazione dice use_addon ON.
@@ -419,7 +428,8 @@ class VimarVideocitofonoCard extends HTMLElement {
     // l'audio sul gesto utente (l'autoplay parte muto). Riaggancia rimuta.
     if ((c.answer || c.autostart) && g("answer")) g("answer").onclick = () => this._primaryAction();
     if (c.door && g("door")) g("door").onclick = () => this._press(c.door);
-    if (c.hangup && g("hangup")) g("hangup").onclick = () => { this._press(c.hangup); this._setAudio(false); this._stopMic(); this._lastPrimary = 0; };
+    // Riaggancia: nessuna card nuova deve riprendere la conversazione chiusa (vedi NX_MIC_MEMO).
+    if (c.hangup && g("hangup")) g("hangup").onclick = () => { const sid = this._eff().status; if (sid) delete NX_MIC_MEMO[sid]; this._press(c.hangup); this._setAudio(false); this._stopMic(); this._lastPrimary = 0; };
     if (c.dnd && g("dnd")) g("dnd").onclick = () => this._toggle(c.dnd);
     if (c.voicemail && g("voicemail")) g("voicemail").onclick = () => this._toggle(c.voicemail);
     // Interruttore per-dispositivo: l'icona apre la riga, la riga cambia l'interruttore. Due
@@ -604,6 +614,47 @@ class VimarVideocitofonoCard extends HTMLElement {
       if (ic) ic.setAttribute("icon", this._audioOn ? "mdi:volume-high" : "mdi:volume-off");
     }
   }
+  // Audio della targa ripreso dalla card nuova (vedi NX_MIC_MEMO), senza un tocco. Dove il browser
+  // non lo permette (app Companion con la riproduzione automatica dei video spenta, Safari) play()
+  // e' rifiutato: si torna muti e si riavvia il video, e l'altoparlante si riaccende col suo tasto.
+  _riprendiAudio() {
+    const v = this._vid;
+    if (!v || !v.play) return;
+    this._setAudio(true);
+    let p = null;
+    try { p = v.play(); } catch (e) {}
+    if (p && p.catch) p.catch((e) => {
+      if (this._vid !== v || !this._audioOn || !e || e.name !== "NotAllowedError") return;
+      this._setAudio(false);
+      try { const q = v.play(); if (q && q.catch) q.catch(() => {}); } catch (x) {}
+    });
+  }
+  // Card nuova nella conversazione in cui la card di prima aveva il microfono aperto (vedi
+  // NX_MIC_MEMO): lo riprende col muto scelto, e l'audio della targa se era acceso. Si guarda una
+  // volta sola, al primo Stato noto con la card nella pagina (una card nascosta da una condizione
+  // riceve hass senza esserci, e Lovelace da' hass alla card nuova prima di attaccarla) e con la
+  // config definitiva (la risposta del WS ricostruisce la card: prima, il microfono si
+  // chiederebbe due volte).
+  _leggiMemo() {
+    if (this._memoVisto || this._ws === undefined || !this.isConnected || this._detached) return;
+    const sid = this._eff().status;
+    // Stato di adesso dall'hass della pagina, come in _resync: quello di una card che torna e' fermo
+    // al distacco (connectedCallback arriva prima dell'hass nuovo).
+    const ha = document.querySelector("home-assistant");
+    const hs = (ha && ha.hass && ha.hass.states) ? ha.hass : this._hass;
+    const st = (sid && hs && hs.states && hs.states[sid]) || null;
+    const cat = this._statoCat(st);
+    if (!cat) return; // Stato ignoto o in un vuoto adesso: si guarda quando torna
+    this._memoVisto = true;
+    const m = NX_MIC_MEMO[sid];
+    if (!m) return;
+    delete NX_MIC_MEMO[sid];
+    if (cat === "conv" && m.lc === (st.last_changed || null) && !this._micWanted) {
+      this._micWanted = true; this._micOpened = true; this._micMuteChoice = m.muted;
+      this._micWantedMode = m.mode; this._micWantedAt = m.at;
+      if (m.audio) this._riprendiAudio();
+    }
+  }
   // ---- microfono (audio a due vie) ----
   // NB: da provare alla targa; richiede app Companion/https. Il mic parte ACCESO alla risposta
   // e si puo' silenziare col suo tasto (rumore in stanza); si chiude a fine conversazione.
@@ -672,6 +723,12 @@ class VimarVideocitofonoCard extends HTMLElement {
     const d = this._detached;
     if (!d || !this.isConnected) return;
     this._unwatchDetached();
+    // Tornata questa card: il suo promemoria per una card nuova non serve piu'.
+    if (this._memoRec) {
+      const sid = this._eff().status;
+      if (sid && NX_MIC_MEMO[sid] === this._memoRec) delete NX_MIC_MEMO[sid];
+      this._memoRec = null;
+    }
     if (d.fine) {
       this._detached = null;
       if (this._audioOn) this._setAudio(false);
@@ -713,6 +770,18 @@ class VimarVideocitofonoCard extends HTMLElement {
       this._micForget();
       const attiva = d.cat === "conv" || d.cat === "ring" || d.cat === "dial";
       if ((cat === "ring" || cat === "dial") && attiva && cat !== d.cat && this._audioOn) this._setAudio(false);
+    }
+    // Questa card riprende la richiesta: il promemoria lasciato intanto da un'altra card (una card
+    // nuova della plancia, mentre questa era in un pannello tenuto in memoria) non serve piu', e se
+    // e' della stessa conversazione se ne prende l'ultima scelta (muto, altoparlante).
+    const m = (this._micWanted && id) ? NX_MIC_MEMO[id] : null;
+    if (m) {
+      delete NX_MIC_MEMO[id];
+      if (cat === "conv" && m.lc === lc) {
+        this._micMuteChoice = m.muted;
+        if (!m.audio && this._audioOn) this._setAudio(false);
+        else if (m.audio && !this._audioOn) this._riprendiAudio();
+      }
     }
   }
   // Card staccata con qualcosa in sospeso (microfono chiesto, audio della targa acceso): una vista
@@ -809,6 +878,7 @@ class VimarVideocitofonoCard extends HTMLElement {
   }
   connectedCallback() {
     this._resync();
+    this._leggiMemo();
     if (this._built && this._eff().camera && this._vid && !this._io) this._setupLive();
     if (this._built) { this._renderDisp(); this._listenGuard(); }
   }
@@ -820,6 +890,12 @@ class VimarVideocitofonoCard extends HTMLElement {
       const st = this._s(this._eff().status);
       const cat = this._lastCat || "";
       this._detached = { stato: !!st, cat, lc: this._lastLc || null, seen: this._lastSeen, at: Date.now(), attiva: cat === "conv" || cat === "ring" || cat === "dial", fine: false };
+      // Promemoria per una card nuova, se questa non torna (vedi NX_MIC_MEMO).
+      const sid = this._eff().status;
+      if (sid && st && cat === "conv" && this._lastLc && this._micWanted && this._micOpened) {
+        this._memoRec = { lc: this._lastLc, muted: !!this._micMuteChoice, mode: this._micWantedMode, at: this._micWantedAt, audio: !!this._audioOn };
+        NX_MIC_MEMO[sid] = this._memoRec;
+      }
     }
     // Anche se era gia' staccata (riattaccata con lo Stato in un vuoto, poi di nuovo staccata).
     this._watchDetached();
@@ -908,6 +984,7 @@ class VimarVideocitofonoCard extends HTMLElement {
       this._lastCat = cat; this._lastLc = lc;
     }
     this._resync();
+    this._leggiMemo();
     // Suonata NUOVA (fronte di salita, ignorando i vuoti unavailable/unknown): una richiesta di
     // prima (Autoaccensione, chiamata precedente) non vale; Rispondi si tocca solo dopo. Fronte
     // solo da uno Stato gia' visto "non in arrivo": il primo giro con la configurazione di default
